@@ -1,0 +1,107 @@
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.sessions import SessionMiddleware
+
+from app.api.routes.auth import router as auth_router
+from app.api.routes.health import router as health_router
+
+from app.clients.mcp.client_manager import MCPClientManager
+from app.core.config import settings
+from app.core.logging_config import configure_logging
+from app.database.session import engine
+from app.api.routes.participants import router as participants_router
+from app.api.routes.calendar import router as calendar_router
+
+
+configure_logging()
+
+
+session_secret = settings.session_secret_key.get_secret_value()
+
+if not session_secret:
+    raise RuntimeError(
+        "SESSION_SECRET_KEY is not configured."
+    )
+
+# Manage application startup and shutdown.
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+
+    mcp_manager = MCPClientManager()
+
+    try:
+        await mcp_manager.connect()
+
+        app.state.mcp_manager = mcp_manager
+
+        yield
+
+    finally:
+        await mcp_manager.close()
+        await engine.dispose()
+
+
+app = FastAPI(
+    title=settings.app_name,
+    description=("AI-powered meeting intelligence and " "productivity platform."),
+    version="0.2.0",
+    debug=settings.app_debug,
+    lifespan=lifespan,
+    swagger_ui_parameters={
+        "withCredentials": True,
+    },
+)
+
+
+# Browser session management.
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=session_secret,
+    session_cookie="recallo_session",
+    max_age=settings.session_max_age_seconds,
+    same_site=(
+        "none" if settings.app_env == "production" else "lax"
+    ),
+    https_only=settings.app_env == "production",
+)
+
+
+# Frontend-backend communication.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[settings.frontend_origin],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
+)
+
+
+app.include_router(
+    health_router,
+    prefix=settings.api_prefix,
+)
+
+app.include_router(
+    auth_router,
+    prefix=settings.api_prefix,
+)
+
+app.include_router(
+    participants_router,
+    prefix=settings.api_prefix,
+)
+
+app.include_router(
+    calendar_router,
+    prefix=settings.api_prefix,
+)
+
+@app.get("/")
+async def root():
+    return {
+        "application": "Recallo",
+        "version": "0.2.0",
+        "message": "Recallo API is running.",
+    }
