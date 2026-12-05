@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     session_secret_key: SecretStr = SecretStr("")
     session_max_age_seconds: int = 604800  # 7 days
 
+    # MCP internal authentication
+    mcp_internal_shared_secret: SecretStr = SecretStr("")
+
     # Frontend
     frontend_origin: str = "http://127.0.0.1:5500"
 

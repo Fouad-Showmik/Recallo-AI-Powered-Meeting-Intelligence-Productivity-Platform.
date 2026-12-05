@@ -1,0 +1,991 @@
+
+import logging
+from datetime import datetime, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from openai import AsyncOpenAI
+
+from langchain_core.messages import AIMessage
+from langgraph.runtime import Runtime
+from langgraph.types import interrupt
+
+from app.agents.state import (
+    RecalloState,
+    RecalloRuntimeContext,
+    MeetingRequest,
+    ParticipantReference,
+)
+
+from app.agents.tools.mcp_tools import (
+    RecalloMCPTools,
+    RecalloMCPError,
+    RecalloMCPApprovalError,
+)
+
+from app.core.config import settings
+
+
+logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# RESPONSE HELPERS
+# ============================================================
+
+def assistant_update(
+    response_text: str,
+    workflow_status: str,
+    **updates: Any,
+) -> dict[str, Any]:
+
+    return {
+        **updates,
+        "messages": [
+            AIMessage(content=response_text)
+        ],
+        "response_text": response_text,
+        "workflow_status": workflow_status,
+    }
+
+
+def get_message_history(state: RecalloState) -> list[dict]:
+    """Convert recent graph messages into OpenAI input."""
+
+    converted = []
+
+    for message in state.get("messages", [])[-12:]:
+
+        if isinstance(message, dict):
+            message_type = message.get(
+                "type",
+                message.get("role"),
+            )
+            content = message.get("content")
+
+        else:
+            message_type = getattr(message, "type", None)
+            content = getattr(message, "content", None)
+
+        if message_type in ("human", "user"):
+            role = "user"
+
+        elif message_type in ("ai", "assistant"):
+            role = "assistant"
+
+        else:
+            continue
+
+        if isinstance(content, str):
+            text = content
+
+        elif isinstance(content, list):
+            text = "\n".join(
+                block.get("text", "")
+                if isinstance(block, dict)
+                else str(block)
+                for block in content
+            )
+
+        else:
+            continue
+
+        if text.strip():
+            converted.append({
+                "role": role,
+                "content": text.strip(),
+            })
+
+    return converted
+
+
+def parse_datetime(value: str) -> datetime:
+    """Parse an ISO 8601 timestamp."""
+
+    result = datetime.fromisoformat(value)
+
+    if result.tzinfo is None:
+        raise ValueError(
+            "Datetime must include a timezone offset."
+        )
+
+    return result
+
+
+def format_slots(slots: list[dict]) -> str:
+    """Create a readable available-slot list."""
+
+    if not slots:
+        return "No available slots were found."
+
+    lines = []
+
+    for index, slot in enumerate(slots[:8], start=1):
+
+        start = parse_datetime(slot["start_at"])
+        end = parse_datetime(slot["end_at"])
+
+        lines.append(
+            f"{index}. {start.strftime('%A, %d %B %Y %I:%M %p')} "
+            f"- {end.strftime('%I:%M %p')} "
+            f"({slot['timezone']})"
+        )
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# OPENAI STRUCTURED EXTRACTION
+# ============================================================
+
+MEETING_EXTRACTION_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "title": {
+            "type": ["string", "null"],
+        },
+        "description": {
+            "type": ["string", "null"],
+        },
+        "timezone": {
+            "type": "string",
+        },
+        "duration_minutes": {
+            "type": "integer",
+        },
+        "availability_start_at": {
+            "type": ["string", "null"],
+        },
+        "availability_end_at": {
+            "type": ["string", "null"],
+        },
+        "preferred_start_at": {
+            "type": ["string", "null"],
+        },
+        "attendees": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "display_name": {
+                        "type": ["string", "null"],
+                    },
+                    "email": {
+                        "type": ["string", "null"],
+                    },
+                },
+                "required": [
+                    "display_name",
+                    "email",
+                ],
+            },
+        },
+        "event_id": {
+            "type": ["string", "null"],
+        },
+    },
+    "required": [
+        "title",
+        "description",
+        "timezone",
+        "duration_minutes",
+        "availability_start_at",
+        "availability_end_at",
+        "preferred_start_at",
+        "attendees",
+        "event_id",
+    ],
+}
+
+
+async def extract_request_details_node(
+    state: RecalloState,
+    runtime: Runtime[RecalloRuntimeContext],
+) -> dict[str, Any]:
+    """
+    Extract meeting requirements from the conversation.
+
+    The LLM extracts information only. It does not
+    execute any external operation.
+    """
+
+    intent = state.get("intent", "unknown")
+    timezone = runtime.context.timezone
+
+    try:
+        local_now = datetime.now(
+            ZoneInfo(timezone)
+        ).isoformat()
+
+    except Exception:
+        logger.exception("Invalid user timezone.")
+        return assistant_update(
+            "Your configured timezone is invalid. "
+            "Please check your account settings.",
+            "failed",
+            error_code="invalid_timezone",
+        )
+
+    instructions = f"""
+You are Recallo's meeting information extraction component.
+
+Current local datetime: {local_now}
+User timezone: {timezone}
+Current intent: {intent}
+
+Extract the information needed for the current request.
+
+Rules:
+
+1. Use the entire conversation history to resolve references.
+2. Use the latest user message to identify changes.
+3. Preserve previously supplied details when the user
+   provides a follow-up such as a different time.
+4. Use ISO 8601 timestamps with timezone offsets.
+5. For a date-only calendar search, use 09:00 to 17:00
+   in the user's timezone.
+6. If a specific meeting time is requested, put that
+   time in preferred_start_at.
+7. For a meeting duration not specified by the user,
+   use 30 minutes.
+8. Do not invent participant email addresses.
+9. For a participant search, extract a display name
+   and/or email.
+10. For RSVP synchronization, extract the Google
+    Calendar event ID.
+11. Return null for unavailable optional values.
+12. If an essential value is missing, leave it null.
+"""
+
+    messages = get_message_history(state)
+
+    if not messages:
+        return assistant_update(
+            "Please provide the details of your request.",
+            "awaiting_user_input",
+        )
+
+    client = AsyncOpenAI(
+        api_key=settings.openai_api_key.get_secret_value()
+    )
+
+    try:
+
+        response = await client.responses.create(
+            model=settings.openai_model,
+            instructions=instructions,
+            input=messages,
+            text={
+                "format": {
+                    "type": "json_schema",
+                    "name": "recallo_meeting_extraction",
+                    "strict": True,
+                    "schema": MEETING_EXTRACTION_SCHEMA,
+                }
+            },
+        )
+
+        import json
+
+        extracted = json.loads(response.output_text)
+        # Always use the authenticated user's configured timezone.
+        extracted["timezone"] = timezone
+
+    finally:
+        await client.close()
+
+    meeting_request: MeetingRequest = {
+        "title": extracted["title"],
+        "description": extracted["description"],
+        "timezone": extracted["timezone"],
+        "duration_minutes": extracted["duration_minutes"],
+        "availability_start_at": extracted[
+            "availability_start_at"
+        ],
+        "availability_end_at": extracted[
+            "availability_end_at"
+        ],
+        "preferred_start_at": extracted[
+            "preferred_start_at"
+        ],
+        "attendees": extracted["attendees"],
+    }
+
+    event_id = extracted["event_id"]
+
+    # --------------------------------------------------------
+    # Validate required information
+    # --------------------------------------------------------
+
+    if intent == "schedule_meeting":
+
+        if not meeting_request.get("title"):
+            return assistant_update(
+                "What would you like to name the meeting?",
+                "awaiting_user_input",
+                meeting_request=meeting_request,
+            )
+
+        if not meeting_request.get("attendees"):
+            return assistant_update(
+                "Who would you like to invite to the meeting?",
+                "awaiting_user_input",
+                meeting_request=meeting_request,
+            )
+
+    if intent in ("schedule_meeting", "check_availability"):
+
+        if (
+            not meeting_request.get("availability_start_at")
+            or not meeting_request.get("availability_end_at")
+        ):
+            return assistant_update(
+                "Which date or date range should I check?",
+                "awaiting_user_input",
+                meeting_request=meeting_request,
+            )
+
+    if intent == "resolve_participant":
+
+        if not meeting_request.get("attendees"):
+            return assistant_update(
+                "Please provide the participant's name or email.",
+                "awaiting_user_input",
+                meeting_request=meeting_request,
+            )
+
+    if intent == "sync_rsvp" and not event_id:
+        return assistant_update(
+            "Please provide the Google Calendar event ID.",
+            "awaiting_user_input",
+        )
+
+    logger.info(
+        "Request details extracted for intent: %s",
+        intent,
+    )
+
+    return {
+        "meeting_request": meeting_request,
+        "event_id": event_id,
+        "workflow_status": "processing",
+        "error_code": None,
+        "error_message": None,
+    }
+
+
+# ============================================================
+# PARTICIPANT RESOLUTION
+# ============================================================
+
+async def resolve_participants_node(
+    state: RecalloState,
+    runtime: Runtime[RecalloRuntimeContext],
+) -> dict[str, Any]:
+    """
+    Resolve all meeting attendees using the user's directory
+    and saved calendar attendee history.
+    """
+
+    meeting_request = state.get("meeting_request", {})
+    attendees = meeting_request.get("attendees", [])
+
+    if not attendees:
+        return assistant_update(
+            "I couldn't identify any participants. "
+            "Please provide their names or email addresses.",
+            "awaiting_user_input",
+        )
+
+    tools = RecalloMCPTools(
+        user_id=runtime.context.user_id,
+    )
+
+    resolved: list[ParticipantReference] = []
+    resolved_attendees: list[dict[str, str]] = []
+    unresolved: list[str] = []
+
+    for attendee in attendees:
+        display_name = attendee.get("display_name")
+        email = attendee.get("email")
+
+        if not display_name and not email:
+            unresolved.append("Unknown participant")
+            continue
+
+        result = await tools.resolve_participant(
+            display_name=display_name,
+            email=email,
+        )
+
+        status = result.get("status")
+        participant = result.get("participant", {})
+
+        if status == "found":
+            resolved_participant = {
+                "participant_id": participant["id"],
+                "display_name": participant["display_name"],
+                "email": participant["email"],
+                "source": participant.get("source", ""),
+                "resolution_status": "resolved",
+            }
+
+            resolved.append(resolved_participant)
+
+            # Keep the meeting request synchronized with the
+            # resolved participant information.
+            resolved_attendees.append({
+                "display_name": participant["display_name"],
+                "email": participant["email"],
+            })
+
+        elif status in (
+            "confirmation_required",
+            "needs_confirmation",
+        ):
+            pending_email = (
+                participant.get("email") or email
+            )
+
+            pending_name = (
+                participant.get("display_name")
+                or display_name
+                or pending_email
+            )
+
+            if not pending_email:
+                unresolved.append(
+                    f"Please provide an email for {pending_name}."
+                )
+                continue
+
+            pending = {
+                "display_name": pending_name,
+                "email": pending_email,
+                "source": "user_provided",
+            }
+
+            return {
+                "resolved_participants": resolved,
+                "unresolved_participants": [],
+                "pending_participant_confirmation": pending,
+                "approval_request": {
+                    "action": "confirm_participant",
+                    "summary": (
+                        f"Save {pending_name} "
+                        f"({pending_email}) to your "
+                        "Participant Directory?"
+                    ),
+                },
+                "approval_decision": "pending",
+                "workflow_status": "awaiting_approval",
+            }
+
+        elif status in ("ambiguous", "multiple_matches"):
+            unresolved.append(
+                f"Multiple possible matches for "
+                f"{display_name or email}. Please provide an email."
+            )
+
+        else:
+            unresolved.append(
+                f"Could not resolve {display_name or email}. "
+                "Please provide a valid email address."
+            )
+
+    if unresolved:
+        return assistant_update(
+            "\n".join(unresolved),
+            "awaiting_user_input",
+            resolved_participants=resolved,
+            unresolved_participants=unresolved,
+            pending_participant_confirmation=None,
+        )
+
+    # Update the original meeting request with resolved emails.
+    updated_meeting_request = {
+        **meeting_request,
+        "attendees": resolved_attendees,
+    }
+
+    if state.get("intent") == "resolve_participant":
+        participant_lines = [
+            f"- {p['display_name']}: {p['email']}"
+            for p in resolved
+        ]
+
+        return assistant_update(
+            "I found the following participants:\n"
+            + "\n".join(participant_lines),
+            "completed",
+            meeting_request=updated_meeting_request,
+            resolved_participants=resolved,
+            unresolved_participants=[],
+        )
+
+    return {
+        "meeting_request": updated_meeting_request,
+        "resolved_participants": resolved,
+        "unresolved_participants": [],
+        "pending_participant_confirmation": None,
+        "workflow_status": "processing",
+    }
+
+
+# ============================================================
+# HUMAN APPROVAL NODE
+# ============================================================
+
+async def request_approval_node(
+    state: RecalloState,
+    runtime: Runtime[RecalloRuntimeContext],
+) -> dict[str, Any]:
+    """
+    Pause execution until the authenticated user
+    explicitly approves or rejects an operation.
+
+    This node does not execute the operation.
+    """
+
+    approval = state.get("approval_request")
+
+    if not approval:
+        return {
+            "workflow_status": "failed",
+            "error_code": "missing_approval_request",
+            "error_message": "Approval details are missing.",
+        }
+
+    action = approval["action"]
+
+    details = {
+        "action": action,
+        "summary": approval["summary"],
+    }
+
+    if action == "create_meeting_event":
+        details["meeting_request"] = state.get(
+            "meeting_request",
+            {},
+        )
+        details["selected_slot"] = state.get(
+            "selected_slot",
+            {},
+        )
+        details["attendees"] = state.get(
+            "resolved_participants",
+            [],
+        )
+
+    elif action == "confirm_participant":
+        details["participant"] = state.get(
+            "pending_participant_confirmation",
+            {},
+        )
+
+    # The interrupt suspends execution here.
+    # No external operation has been performed yet.
+    decision = interrupt({
+        "type": "approval_required",
+        **details,
+    })
+
+    approved = (
+        isinstance(decision, dict)
+        and decision.get("approved") is True
+    )
+
+    if not approved:
+        return assistant_update(
+            "The operation was not approved. "
+            "No changes have been made.",
+            "completed",
+            approval_decision="rejected",
+            approval_request=None,
+            pending_participant_confirmation=None,
+        )
+
+    # A positive resume value alone is NOT authorization.
+    # Only the trusted backend can supply this runtime grant.
+    if action not in runtime.context.approved_actions:
+
+        logger.warning(
+            "Approval resume received without trusted grant: %s",
+            action,
+        )
+
+        return assistant_update(
+            "The approval could not be verified. "
+            "No changes have been made.",
+            "failed",
+            approval_decision="rejected",
+            approval_request=None,
+            pending_participant_confirmation=None,
+            error_code="approval_grant_missing",
+        )
+
+    return {
+        "approval_decision": "approved",
+        "workflow_status": "executing",
+    }
+
+
+# ============================================================
+# CONFIRM PARTICIPANT
+# ============================================================
+
+async def confirm_participant_node(
+    state: RecalloState,
+    runtime: Runtime[RecalloRuntimeContext],
+) -> dict[str, Any]:
+    """
+    Persist an unknown participant after approval.
+    """
+
+    pending = state.get(
+        "pending_participant_confirmation"
+    )
+
+    if not pending:
+        return {
+            "workflow_status": "failed",
+            "error_code": "missing_participant_confirmation",
+        }
+
+    if (
+        state.get("approval_decision") != "approved"
+        or "confirm_participant"
+        not in runtime.context.approved_actions
+    ):
+        return {
+            "workflow_status": "failed",
+            "error_code": "participant_confirmation_not_authorized",
+        }
+
+    tools = RecalloMCPTools(
+        user_id=runtime.context.user_id,
+        approved_actions=runtime.context.approved_actions,
+    )
+
+    result = await tools.confirm_participant(
+        display_name=pending["display_name"],
+        email=pending["email"],
+        source=pending["source"],
+    )
+
+    logger.info(
+        "Participant confirmed and saved: %s",
+        pending["email"],
+    )
+
+    return {
+        "pending_participant_confirmation": None,
+        "approval_request": None,
+        "approval_decision": None,
+        "workflow_status": "processing",
+    }
+
+
+# ============================================================
+# CALENDAR AVAILABILITY
+# ============================================================
+
+async def check_availability_node(
+    state: RecalloState,
+    runtime: Runtime[RecalloRuntimeContext],
+) -> dict[str, Any]:
+    """
+    Retrieve calendar availability through the MCP server.
+
+    For scheduling, compare the preferred time with
+    the actual available slots.
+    """
+
+    request = state.get("meeting_request", {})
+
+    start_at = request.get("availability_start_at")
+    end_at = request.get("availability_end_at")
+
+    if not start_at or not end_at:
+        return assistant_update(
+            "Please provide a date or date range to check.",
+            "awaiting_user_input",
+        )
+
+    tools = RecalloMCPTools(
+        user_id=runtime.context.user_id,
+    )
+
+    result = await tools.get_available_slots(
+        start_at=start_at,
+        end_at=end_at,
+        meeting_duration_minutes=request.get(
+            "duration_minutes",
+            30,
+        ),
+        slot_interval_minutes=15,
+        timezone=request.get(
+            "timezone",
+            runtime.context.timezone,
+        ),
+    )
+
+    slots = result.get("slots", [])
+
+    if not slots:
+
+        return assistant_update(
+            "I couldn't find any available meeting slots "
+            "during the requested period.",
+            "completed",
+            available_slots=[],
+        )
+
+    intent = state.get("intent")
+
+    # --------------------------------------------------------
+    # Availability-only request
+    # --------------------------------------------------------
+
+    if intent == "check_availability":
+
+        return assistant_update(
+            "Here are your available meeting times:\n\n"
+            + format_slots(slots),
+            "completed",
+            available_slots=slots,
+        )
+
+    # --------------------------------------------------------
+    # Scheduling request
+    # --------------------------------------------------------
+
+    preferred_start = request.get("preferred_start_at")
+
+    selected_slot = None
+
+    if preferred_start:
+
+        preferred_dt = parse_datetime(preferred_start)
+
+        for slot in slots:
+
+            slot_start = parse_datetime(
+                slot["start_at"]
+            )
+
+            if (
+                slot_start.utcoffset()
+                == preferred_dt.utcoffset()
+                and slot_start == preferred_dt
+            ):
+                selected_slot = slot
+                break
+
+    if selected_slot is None:
+
+        return assistant_update(
+            "I found these available times. "
+            "Which one would you prefer?\n\n"
+            + format_slots(slots),
+            "awaiting_user_input",
+            available_slots=slots,
+            selected_slot=None,
+        )
+
+    # A matching slot is selected.
+    # Meeting creation still requires explicit approval.
+
+    attendees = state.get("resolved_participants", [])
+
+    attendee_summary = ", ".join(
+        p["display_name"]
+        for p in attendees
+    )
+
+    summary = (
+        f"Schedule '{request['title']}' for "
+        f"{selected_slot['start_at']} with "
+        f"{attendee_summary}?"
+    )
+
+    return {
+        "available_slots": slots,
+        "selected_slot": selected_slot,
+        "approval_request": {
+            "action": "create_meeting_event",
+            "summary": summary,
+        },
+        "approval_decision": "pending",
+        "workflow_status": "awaiting_approval",
+    }
+
+
+# ============================================================
+# MEETING CREATION
+# ============================================================
+
+async def create_meeting_node(
+    state: RecalloState,
+    runtime: Runtime[RecalloRuntimeContext],
+) -> dict[str, Any]:
+    """
+    Execute meeting creation only after approval.
+
+    The backend-issued runtime grant is checked again.
+    """
+
+    if (
+        state.get("approval_decision") != "approved"
+        or "create_meeting_event"
+        not in runtime.context.approved_actions
+    ):
+        return {
+            "workflow_status": "failed",
+            "error_code": "meeting_creation_not_authorized",
+        }
+
+    request = state.get("meeting_request", {})
+    slot = state.get("selected_slot", {})
+    attendees = state.get("resolved_participants", [])
+
+    approval_request = state.get("approval_request", {})
+
+    if approval_request.get("action") != "create_meeting_event":
+        return {
+            "workflow_status": "failed",
+            "error_code": "invalid_approval_action",
+        }
+
+    if (
+        not request.get("title")
+        or not slot.get("start_at")
+        or not slot.get("end_at")
+        or not attendees
+    ):
+        return {
+            "workflow_status": "failed",
+            "error_code": "meeting_details_incomplete",
+        }
+
+    invalid_attendees = [
+        attendee
+        for attendee in attendees
+        if not attendee.get("email")
+        or not attendee.get("display_name")
+    ]
+
+    if invalid_attendees:
+        return {
+            "workflow_status": "failed",
+            "error_code": "invalid_meeting_attendees",
+        }
+
+    tools = RecalloMCPTools(
+        user_id=runtime.context.user_id,
+        approved_actions=runtime.context.approved_actions,
+    )
+
+    result = await tools.create_meeting_event(
+        title=request["title"],
+        start_at=slot["start_at"],
+        end_at=slot["end_at"],
+        timezone=request.get(
+            "timezone",
+            runtime.context.timezone,
+        ),
+        description=request.get("description"),
+        attendees=[
+            {
+                "email": p["email"],
+                "displayName": p["display_name"],
+            }
+            for p in attendees
+        ],
+    )
+
+    logger.info(
+        "Meeting created through MCP: %s",
+        result.get("event_id"),
+    )
+
+    meet_url = result.get("google_meet_url")
+
+    response_text = (
+        f"Your meeting '{result['title']}' has been scheduled successfully.\n\n"
+        f"Google Meet: {meet_url or 'Conference link pending'}\n"
+        f"Calendar event: {result.get('html_link', '')}"
+    )
+
+    return assistant_update(
+        response_text,
+        "completed",
+        created_meeting=result,
+        approval_request=None,
+        approval_decision=None,
+    )
+
+
+# ============================================================
+# RSVP SYNCHRONIZATION
+# ============================================================
+
+async def sync_rsvp_node(
+    state: RecalloState,
+    runtime: Runtime[RecalloRuntimeContext],
+) -> dict[str, Any]:
+    """
+    Synchronize Google Calendar attendee responses
+    through the existing MCP operation.
+    """
+
+    event_id = state.get("event_id")
+
+    if not event_id:
+        return assistant_update(
+            "Please provide the Google Calendar event ID.",
+            "awaiting_user_input",
+        )
+
+    tools = RecalloMCPTools(
+        user_id=runtime.context.user_id,
+    )
+
+    result = await tools.sync_attendee_responses(
+        event_id=event_id,
+    )
+
+    attendee_lines = []
+
+    for attendee in result.get("attendees", []):
+
+        attendee_lines.append(
+            f"- {attendee.get('email')}: "
+            f"{attendee.get('rsvp_status')}"
+        )
+
+    response_text = (
+        f"RSVP synchronization completed.\n"
+        f"Attendees found: {result.get('attendee_count', 0)}\n"
+        f"Records updated: {result.get('updated_count', 0)}\n\n"
+        + ("\n".join(attendee_lines) if attendee_lines else "No attendee details returned.")
+    )
+
+    return assistant_update(
+        response_text,
+        "completed",
+        rsvp_sync_result=result,
+    )
+
+
+__all__ = [
+    "extract_request_details_node",
+    "resolve_participants_node",
+    "request_approval_node",
+    "confirm_participant_node",
+    "check_availability_node",
+    "create_meeting_node",
+    "sync_rsvp_node",
+]

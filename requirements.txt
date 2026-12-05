@@ -15,7 +15,9 @@ alembic>=1.16,<2.0
 pgvector>=0.4,<1.0
 
 # Agent orchestration and MCP
+
 langgraph>=1.0,<2.0
+langchain-core>=1.0,<2.0
 mcp[cli]>=2.0,<3.0
 
 # OpenAI
@@ -29,7 +31,7 @@ google-auth-httplib2>=0.2,<1.0
 
 # Security and HTTP
 cryptography>=45,<46
-httpx>=0.28,<1.0
+httpx2>=2.17,<3.0
 itsdangerous>=2.2,<3.0
 
 # Testing
@@ -38,3 +40,7 @@ pytest-asyncio>=1.0,<2.0
 
 
 tzdata>=2024.1
+
+# LangGraph PostgreSQL checkpointing
+langgraph-checkpoint-postgres>=3.2.1,<4.0
+psycopg[binary]>=3.2,<4.0

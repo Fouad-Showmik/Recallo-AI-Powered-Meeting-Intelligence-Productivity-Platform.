@@ -2,6 +2,14 @@ from mcp.server import MCPServer
 
 from app.core.config import settings
 
+from app.mcp_server.tools.participant_tools import (
+    register_participant_tools,
+)
+
+from app.mcp_server.tools.calendar_tools import (
+    register_calendar_tools,
+)
+
 
 mcp = MCPServer(
     settings.app_name,
@@ -15,6 +23,7 @@ mcp = MCPServer(
 )
 
 
+# Basic health-check tool.
 @mcp.tool()
 def recallo_health_check():
     """
@@ -23,6 +32,7 @@ def recallo_health_check():
     return "Recallo MCP server is operational."
 
 
+# Workspace resource.
 @mcp.resource("recallo://workspace/overview")
 def workspace_overview():
     """
@@ -44,6 +54,7 @@ def workspace_overview():
     """
 
 
+# Meeting briefing prompt.
 @mcp.prompt(title="Prepare a meeting briefing")
 def prepare_meeting_briefing(
     meeting_title: str,
@@ -69,5 +80,10 @@ def prepare_meeting_briefing(
     """
 
 
-# Create the Streamable HTTP ASGI application.
+# Register application tools.
+register_participant_tools(mcp)
+register_calendar_tools(mcp)
+
+
+# Streamable HTTP ASGI application.
 app = mcp.streamable_http_app()

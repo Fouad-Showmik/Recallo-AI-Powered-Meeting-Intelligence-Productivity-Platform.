@@ -1,0 +1,966 @@
+import json
+import logging
+from typing import Any, Literal
+
+from openai import AsyncOpenAI
+
+from langchain_core.messages import AIMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
+
+from app.agents.state import (
+    RecalloInputState,
+    RecalloRuntimeContext,
+    RecalloState,
+    WorkflowStatus,
+)
+from app.agents.nodes import (
+    extract_request_details_node,
+    resolve_participants_node,
+    request_approval_node,
+    confirm_participant_node,
+    check_availability_node,
+    create_meeting_node,
+    sync_rsvp_node,
+)
+
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# INTENT CLASSIFICATION CONFIGURATION
+# ============================================================
+
+VALID_INTENTS: frozenset[str] = frozenset(
+    {
+        "schedule_meeting",
+        "check_availability",
+        "resolve_participant",
+        "sync_rsvp",
+        "meeting_question",
+        "general_conversation",
+        "unknown",
+    }
+)
+
+
+INTENT_CLASSIFICATION_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "intent": {
+            "type": "string",
+            "enum": [
+                "schedule_meeting",
+                "check_availability",
+                "resolve_participant",
+                "sync_rsvp",
+                "meeting_question",
+                "general_conversation",
+                "unknown",
+            ],
+        },
+        "confidence": {
+            "type": "number",
+        },
+    },
+    "required": [
+        "intent",
+        "confidence",
+    ],
+}
+
+
+INTENT_CLASSIFICATION_INSTRUCTIONS = """
+You are the intent classification component of Recallo,
+an AI-powered meeting intelligence and productivity assistant.
+
+Classify the user's latest request into exactly one intent:
+
+1. schedule_meeting:
+   The user wants to schedule, create, or arrange a meeting.
+
+2. check_availability:
+   The user wants to check available meeting times
+   or calendar availability.
+
+3. resolve_participant:
+   The user wants to identify, find, or confirm
+   a meeting participant.
+
+4. sync_rsvp:
+   The user wants to check or synchronize
+   meeting attendee responses.
+
+5. meeting_question:
+   The user asks about a previously held meeting,
+   its transcript, summary, decisions,
+   action items, or meeting history.
+
+6. general_conversation:
+   General questions, greetings, explanations,
+   and conversations.
+
+7. unknown:
+   The request cannot confidently be assigned
+   to another category.
+
+Rules:
+- Classify the user's actual intent.
+- Use recent conversation context when relevant.
+- Give priority to the latest user message.
+- Do not invent meeting details.
+- Do not interpret a request as approval
+  to create or modify a meeting.
+- Never execute tools or perform actions.
+- Return a confidence value between 0 and 1.
+"""
+
+
+GENERAL_CONVERSATION_INSTRUCTIONS = """
+You are Recallo, an AI-powered meeting intelligence
+and productivity assistant.
+
+For general conversation:
+
+- Be helpful, clear, and concise.
+- Answer the user's actual question.
+- Use the supplied conversation history when relevant.
+- Never claim an action was performed unless a tool
+  successfully confirms its execution.
+- Do not invent information about meetings.
+- Do not claim support for rescheduling, cancellation,
+  transcript summarization, or action-item extraction
+  until those capabilities are implemented.
+
+Current capabilities are being progressively integrated.
+Be transparent about capabilities that are not yet available.
+
+The user's timezone is provided as additional context.
+"""
+
+
+# ============================================================
+# OPENAI CLIENT
+# ============================================================
+
+
+def get_openai_api_key() -> str:
+    """
+    Retrieve the OpenAI API key from application settings.
+    """
+
+    api_key = settings.openai_api_key.get_secret_value()
+
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY is not configured.")
+
+    return api_key
+
+
+async def create_openai_response(
+    *,
+    instructions: str,
+    input_data: str | list[dict[str, str]],
+    response_format: dict[str, Any] | None = None,
+) -> str:
+    """
+    Execute an OpenAI Responses API request.
+
+    Uses the existing Recallo OpenAI configuration.
+    """
+
+    client = AsyncOpenAI(
+        api_key=get_openai_api_key(),
+    )
+
+    try:
+
+        request_arguments: dict[str, Any] = {
+            "model": settings.openai_model,
+            "instructions": instructions,
+            "input": input_data,
+        }
+
+        if response_format is not None:
+            request_arguments["text"] = {
+                "format": response_format,
+            }
+
+        response = await client.responses.create(**request_arguments)
+
+        output_text = response.output_text
+
+        if not output_text or not output_text.strip():
+            raise RuntimeError("OpenAI returned an empty response.")
+
+        return output_text.strip()
+
+    finally:
+        await client.close()
+
+
+# ============================================================
+# MESSAGE HELPERS
+# ============================================================
+
+
+def extract_message_text(content: Any) -> str:
+    """
+    Convert a LangChain message's content into plain text.
+
+    Supports string and block-based message content.
+    """
+
+    if isinstance(content, str):
+        return content.strip()
+
+    if isinstance(content, list):
+
+        text_parts = []
+
+        for block in content:
+
+            if isinstance(block, str):
+                text_parts.append(block)
+
+            elif isinstance(block, dict):
+
+                if block.get("type") in (
+                    "text",
+                    "input_text",
+                    "output_text",
+                ):
+                    text_parts.append(str(block.get("text", "")))
+
+            elif hasattr(block, "text"):
+                text_parts.append(str(block.text))
+
+        return "\n".join(part for part in text_parts if part).strip()
+
+    return ""
+
+
+def get_latest_user_message(
+    messages: list[Any],
+) -> str:
+    """
+    Retrieve the most recent human message.
+    """
+
+    for message in reversed(messages):
+
+        if isinstance(message, dict):
+
+            message_type = message.get(
+                "role",
+                message.get("type"),
+            )
+
+            content = message.get("content")
+
+        else:
+
+            message_type = getattr(
+                message,
+                "type",
+                None,
+            )
+
+            content = getattr(
+                message,
+                "content",
+                None,
+            )
+
+        if message_type in ("human", "user"):
+            return extract_message_text(content)
+
+    return ""
+
+
+def convert_messages_for_openai(
+    messages: list[Any],
+) -> list[dict[str, str]]:
+    """
+    Convert recent LangChain messages into
+    the OpenAI Responses API input format.
+
+    Tool messages and unsupported message types
+    are intentionally excluded.
+    """
+
+    converted_messages: list[dict[str, str]] = []
+
+    # Preserve a bounded amount of recent context.
+    for message in messages[-12:]:
+
+        if isinstance(message, dict):
+
+            message_type = message.get(
+                "role",
+                message.get("type"),
+            )
+
+            content = message.get("content")
+
+        else:
+
+            message_type = getattr(
+                message,
+                "type",
+                None,
+            )
+
+            content = getattr(
+                message,
+                "content",
+                None,
+            )
+
+        if message_type in ("human", "user"):
+            role = "user"
+
+        elif message_type in ("ai", "assistant"):
+            role = "assistant"
+
+        else:
+            continue
+
+        text_content = extract_message_text(content)
+
+        if text_content:
+
+            converted_messages.append(
+                {
+                    "role": role,
+                    "content": text_content,
+                }
+            )
+
+    return converted_messages
+
+
+# ============================================================
+# ASSISTANT RESPONSE HELPER
+# ============================================================
+
+
+def create_assistant_update(
+    response_text: str,
+    workflow_status: WorkflowStatus,
+    **updates: Any,
+) -> dict[str, Any]:
+    """
+    Create a consistent graph state update.
+
+    Every user-facing assistant response is appended
+    to the conversation history.
+    """
+
+    return {
+        **updates,
+        "messages": [AIMessage(content=response_text)],
+        "response_text": response_text,
+        "workflow_status": workflow_status,
+    }
+
+
+# ============================================================
+# NODE 1: INTENT CLASSIFICATION
+# ============================================================
+
+
+async def classify_intent(
+    state: RecalloState,
+) -> dict[str, Any]:
+    """
+    Determine the user's intent using OpenAI.
+
+    This node only classifies the request.
+    It never executes meeting operations.
+    """
+
+    messages = state.get("messages", [])
+
+    request_text = get_latest_user_message(messages)
+
+    # --------------------------------------------------------
+    # Handle empty user input
+    # --------------------------------------------------------
+
+    if not request_text:
+
+        return create_assistant_update(
+            response_text=("Please tell me what you would like help with."),
+            workflow_status="awaiting_user_input",
+            intent="unknown",
+            intent_confidence=0.0,
+            error_code=None,
+            error_message=None,
+        )
+
+    try:
+
+        conversation = convert_messages_for_openai(messages)
+
+        # ----------------------------------------------------
+        # Classify the request
+        # ----------------------------------------------------
+
+        output = await create_openai_response(
+            instructions=INTENT_CLASSIFICATION_INSTRUCTIONS,
+            input_data=conversation,
+            response_format={
+                "type": "json_schema",
+                "name": "recallo_intent_classification",
+                "strict": True,
+                "schema": INTENT_CLASSIFICATION_SCHEMA,
+            },
+        )
+
+        result = json.loads(output)
+
+        if not isinstance(result, dict):
+            raise ValueError("Intent classifier returned invalid JSON.")
+
+        intent = result.get("intent")
+        confidence = float(result.get("confidence", 0.0))
+
+        # ----------------------------------------------------
+        # Validate classification
+        # ----------------------------------------------------
+
+        if intent not in VALID_INTENTS:
+            raise ValueError(f"Unexpected intent returned: {intent}")
+
+        if not 0.0 <= confidence <= 1.0:
+            raise ValueError("Intent confidence must be between 0 and 1.")
+
+        logger.info(
+            "Intent classified: %s (confidence: %.2f)",
+            intent,
+            confidence,
+        )
+
+        # ----------------------------------------------------
+        # Return updated state
+        # ----------------------------------------------------
+
+        return {
+            "request_text": request_text,
+            "intent": intent,
+            "intent_confidence": confidence,
+            "workflow_status": "processing",
+            # Clear errors from a previous invocation.
+            "error_code": None,
+            "error_message": None,
+        }
+
+    except Exception:
+
+        logger.exception("Recallo intent classification failed.")
+
+        return {
+            "request_text": request_text,
+            "intent": "unknown",
+            "intent_confidence": 0.0,
+            "workflow_status": "failed",
+            "error_code": "intent_classification_failed",
+            "error_message": ("Intent classification could not be completed."),
+        }
+
+
+# ============================================================
+# NODE 2: GENERAL CONVERSATION
+# ============================================================
+
+
+async def general_conversation(
+    state: RecalloState,
+    runtime: Runtime[RecalloRuntimeContext],
+) -> dict[str, Any]:
+    """
+    Handle general conversational requests.
+
+    Meeting-related operations are not performed here.
+    """
+
+    messages = convert_messages_for_openai(state.get("messages", []))
+
+    if not messages:
+
+        return create_assistant_update(
+            response_text=("What would you like to discuss?"),
+            workflow_status="awaiting_user_input",
+        )
+
+    timezone = runtime.context.timezone
+
+    instructions = GENERAL_CONVERSATION_INSTRUCTIONS + f"\n\nUser timezone: {timezone}"
+
+    try:
+
+        response_text = await create_openai_response(
+            instructions=instructions,
+            input_data=messages,
+        )
+
+        logger.info("General conversation response generated.")
+
+        return create_assistant_update(
+            response_text=response_text,
+            workflow_status="completed",
+            error_code=None,
+            error_message=None,
+        )
+
+    except Exception:
+
+        logger.exception("Recallo general conversation failed.")
+
+        return create_assistant_update(
+            response_text=(
+                "I'm having trouble generating a response "
+                "right now. Please try again."
+            ),
+            workflow_status="failed",
+            error_code="conversation_generation_failed",
+            error_message=("The assistant could not generate a response."),
+        )
+
+
+# ============================================================
+# NODE 3: CAPABILITY NOT YET CONNECTED
+# ============================================================
+
+
+def capability_not_ready(
+    state: RecalloState,
+) -> dict[str, Any]:
+    """
+    Temporary handler for meeting capabilities.
+
+    These capabilities will be connected to Recallo's
+    existing MCP tools in the next implementation stage.
+    """
+
+    intent = state.get(
+        "intent",
+        "unknown",
+    )
+
+    capability_messages = {
+        "schedule_meeting": (
+            "I understand that you want to schedule a meeting. "
+            "The meeting scheduling workflow is being connected "
+            "to Recallo's Calendar and Participant MCP tools."
+        ),
+        "check_availability": (
+            "I understand that you want to check calendar "
+            "availability. The availability workflow is "
+            "being connected."
+        ),
+        "resolve_participant": (
+            "I understand that you want to find or identify "
+            "a participant. The Participant Directory "
+            "integration is being connected."
+        ),
+        "sync_rsvp": (
+            "I understand that you want to synchronize meeting "
+            "responses. The RSVP workflow is being connected."
+        ),
+        "meeting_question": (
+            "I understand that your question concerns meeting "
+            "history or meeting intelligence. The transcript "
+            "and meeting-memory workflow is not connected yet."
+        ),
+    }
+
+    response_text = capability_messages.get(
+        intent,
+        "This capability is not connected yet.",
+    )
+
+    return create_assistant_update(
+        response_text=response_text,
+        workflow_status="completed",
+    )
+
+
+# ============================================================
+# NODE 4: UNKNOWN INTENT / CLARIFICATION
+# ============================================================
+
+
+def clarify_request(
+    state: RecalloState,
+) -> dict[str, Any]:
+    """
+    Ask the user to clarify an unrecognized request.
+    """
+
+    return create_assistant_update(
+        response_text=(
+            "I'm not completely sure what you need. "
+            "Are you trying to schedule a meeting, "
+            "check availability, find a participant, "
+            "or ask a general question?"
+        ),
+        workflow_status="awaiting_user_input",
+    )
+
+
+# ============================================================
+# NODE 5: ERROR RESPONSE
+# ============================================================
+
+
+def handle_classification_error(
+    state: RecalloState,
+) -> dict[str, Any]:
+    """
+    Return a user-friendly response when classification fails.
+    """
+
+    return create_assistant_update(
+        response_text=(
+            "I'm temporarily unable to understand your request. " "Please try again."
+        ),
+        workflow_status="failed",
+    )
+
+
+# ============================================================
+# CONDITIONAL ROUTING
+# ============================================================
+
+
+
+# ============================================================
+# ROUTING FUNCTIONS
+# ============================================================
+
+def route_after_classification(state: RecalloState):
+
+    if state.get("workflow_status") == "failed":
+        return "handle_classification_error"
+
+    intent = state.get("intent", "unknown")
+
+    if intent == "general_conversation":
+        return "general_conversation"
+
+    if intent == "unknown":
+        return "clarify_request"
+
+    if intent == "meeting_question":
+        return "capability_not_ready"
+
+    return "extract_request_details"
+
+
+def route_after_extraction(state: RecalloState):
+
+    if state.get("workflow_status") in (
+        "awaiting_user_input",
+        "failed",
+    ):
+        return "end"
+
+    intent = state.get("intent")
+
+    if intent == "sync_rsvp":
+        return "sync_rsvp"
+
+    if intent == "check_availability":
+        return "check_availability"
+
+    if intent in (
+        "schedule_meeting",
+        "resolve_participant",
+    ):
+        return "resolve_participants"
+
+    return "end"
+
+
+def route_after_participant_resolution(state: RecalloState):
+
+    if state.get("workflow_status") == "awaiting_user_input":
+        return "end"
+
+    if (
+        state.get("approval_request")
+        and state.get("approval_decision") == "pending"
+    ):
+        return "request_approval"
+
+    if state.get("intent") == "schedule_meeting":
+        return "check_availability"
+
+    return "end"
+
+
+def route_after_approval(state: RecalloState):
+
+    if state.get("approval_decision") != "approved":
+        return "end"
+
+    approval = state.get("approval_request", {})
+    action = approval.get("action")
+
+    if action == "confirm_participant":
+        return "confirm_participant"
+
+    if action == "create_meeting_event":
+        return "create_meeting"
+
+    return "end"
+
+
+def route_after_availability(state: RecalloState):
+
+    if (
+        state.get("intent") == "schedule_meeting"
+        and state.get("selected_slot")
+        and state.get("workflow_status") == "awaiting_approval"
+    ):
+        return "request_approval"
+
+    return "end"
+
+
+# ============================================================
+# GRAPH BUILDER
+# ============================================================
+
+def build_recallo_graph(
+    checkpointer: Any | None = None,
+):
+    """
+    Build and compile the Recallo agent workflow.
+
+    The checkpointer persists workflow state and makes
+    human approval interruptions resumable.
+    """
+
+    builder = StateGraph(
+        state_schema=RecalloState,
+        context_schema=RecalloRuntimeContext,
+        input_schema=RecalloInputState,
+    )
+
+    # --------------------------------------------------------
+    # Register existing conversational nodes
+    # --------------------------------------------------------
+
+    builder.add_node(
+        "classify_intent",
+        classify_intent,
+    )
+
+    builder.add_node(
+        "general_conversation",
+        general_conversation,
+    )
+
+    builder.add_node(
+        "capability_not_ready",
+        capability_not_ready,
+    )
+
+    builder.add_node(
+        "clarify_request",
+        clarify_request,
+    )
+
+    builder.add_node(
+        "handle_classification_error",
+        handle_classification_error,
+    )
+
+    # --------------------------------------------------------
+    # Register operational nodes
+    # --------------------------------------------------------
+
+    builder.add_node(
+        "extract_request_details",
+        extract_request_details_node,
+    )
+
+    builder.add_node(
+        "resolve_participants",
+        resolve_participants_node,
+    )
+
+    builder.add_node(
+        "check_availability",
+        check_availability_node,
+    )
+
+    builder.add_node(
+        "request_approval",
+        request_approval_node,
+    )
+
+    builder.add_node(
+        "confirm_participant",
+        confirm_participant_node,
+    )
+
+    builder.add_node(
+        "create_meeting",
+        create_meeting_node,
+    )
+
+    builder.add_node(
+        "sync_rsvp",
+        sync_rsvp_node,
+    )
+
+    # --------------------------------------------------------
+    # Entry point
+    # --------------------------------------------------------
+
+    builder.add_edge(
+        START,
+        "classify_intent",
+    )
+
+    # --------------------------------------------------------
+    # Classification routing
+    # --------------------------------------------------------
+
+    builder.add_conditional_edges(
+        "classify_intent",
+        route_after_classification,
+        {
+            "general_conversation": "general_conversation",
+            "capability_not_ready": "capability_not_ready",
+            "clarify_request": "clarify_request",
+            "handle_classification_error": (
+                "handle_classification_error"
+            ),
+            "extract_request_details": "extract_request_details",
+        },
+    )
+
+    # --------------------------------------------------------
+    # Request extraction routing
+    # --------------------------------------------------------
+
+    builder.add_conditional_edges(
+        "extract_request_details",
+        route_after_extraction,
+        {
+            "resolve_participants": "resolve_participants",
+            "check_availability": "check_availability",
+            "sync_rsvp": "sync_rsvp",
+            "end": END,
+        },
+    )
+
+    # --------------------------------------------------------
+    # Participant resolution routing
+    # --------------------------------------------------------
+
+    builder.add_conditional_edges(
+        "resolve_participants",
+        route_after_participant_resolution,
+        {
+            "request_approval": "request_approval",
+            "check_availability": "check_availability",
+            "end": END,
+        },
+    )
+
+    # --------------------------------------------------------
+    # Approval routing
+    # --------------------------------------------------------
+
+    builder.add_conditional_edges(
+        "request_approval",
+        route_after_approval,
+        {
+            "confirm_participant": "confirm_participant",
+            "create_meeting": "create_meeting",
+            "end": END,
+        },
+    )
+
+    # --------------------------------------------------------
+    # After participant confirmation, resolve again
+    # --------------------------------------------------------
+
+    builder.add_edge(
+        "confirm_participant",
+        "resolve_participants",
+    )
+
+    # --------------------------------------------------------
+    # Availability routing
+    # --------------------------------------------------------
+
+    builder.add_conditional_edges(
+        "check_availability",
+        route_after_availability,
+        {
+            "request_approval": "request_approval",
+            "end": END,
+        },
+    )
+
+    # --------------------------------------------------------
+    # Terminal operations
+    # --------------------------------------------------------
+
+    builder.add_edge(
+        "create_meeting",
+        END,
+    )
+
+    builder.add_edge(
+        "sync_rsvp",
+        END,
+    )
+
+    builder.add_edge(
+        "general_conversation",
+        END,
+    )
+
+    builder.add_edge(
+        "capability_not_ready",
+        END,
+    )
+
+    builder.add_edge(
+        "clarify_request",
+        END,
+    )
+
+    builder.add_edge(
+        "handle_classification_error",
+        END,
+    )
+
+    # --------------------------------------------------------
+    # Compile graph
+    # --------------------------------------------------------
+
+    return builder.compile(
+        checkpointer=checkpointer,
+    )
+
+
+
+# ============================================================
+# EXPORTS
+# ============================================================
+
+__all__ = [
+    "build_recallo_graph",
+]

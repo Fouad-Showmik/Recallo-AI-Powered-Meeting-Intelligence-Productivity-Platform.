@@ -13,6 +13,7 @@ from app.core.logging_config import configure_logging
 from app.database.session import engine
 from app.api.routes.participants import router as participants_router
 from app.api.routes.calendar import router as calendar_router
+from app.api.routes.agent import router as agent_router
 
 
 configure_logging()
@@ -95,6 +96,11 @@ app.include_router(
 
 app.include_router(
     calendar_router,
+    prefix=settings.api_prefix,
+)
+
+app.include_router(
+    agent_router,
     prefix=settings.api_prefix,
 )
 

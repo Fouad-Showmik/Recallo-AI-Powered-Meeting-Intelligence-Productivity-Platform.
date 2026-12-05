@@ -1,21 +1,62 @@
+
 from contextlib import AsyncExitStack
-from typing import Any
+from uuid import UUID
+
+import httpx2
 
 from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 
 from app.core.config import settings
+from app.core.mcp_auth import create_mcp_identity_headers
 
 
 class MCPClientManager:
+    """
+    Manages the lifecycle of the Recallo MCP client.
 
-    def __init__(self):
+    Supports:
+    - Streamable HTTP connections
+    - Authenticated user context
+    - Approved action context
+    - Tool discovery and execution
+    - Resource and prompt retrieval
+    - Automatic asynchronous cleanup
+    """
+
+    def __init__(
+        self,
+        user_id: UUID | None = None,
+        approved_actions: set[str] | None = None,
+    ):
         self._client: Client | None = None
         self._stack: AsyncExitStack | None = None
 
-    async def connect(self) -> None:
-        """
-        Connect to the Recallo MCP server using Streamable HTTP.
-        """
+        self._user_id = user_id
+        self._approved_actions = approved_actions or set()
+
+        if self._approved_actions and not user_id:
+            raise ValueError(
+                "An authenticated user is required for approved actions."
+            )
+
+    # --------------------------------------------------
+    # Async context manager
+    # --------------------------------------------------
+
+    async def __aenter__(self):
+        await self.connect()
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        await self.close()
+        return False
+
+    # --------------------------------------------------
+    # Connection management
+    # --------------------------------------------------
+
+    async def connect(self):
 
         if self._client is not None:
             return
@@ -24,70 +65,124 @@ class MCPClientManager:
         await stack.__aenter__()
 
         try:
-            self._client = await stack.enter_async_context(
-                Client(settings.mcp_server_url)
+            headers = {}
+
+            if self._user_id:
+                headers = create_mcp_identity_headers(
+                    user_id=self._user_id,
+                    approved_actions=self._approved_actions,
+                )
+
+            http_client = httpx2.AsyncClient(
+                headers=headers,
+                timeout=httpx2.Timeout(
+                    30,
+                    read=300,
+                ),
             )
 
-            # Verify that the server is responding.
+            # Register HTTP client cleanup.
+            await stack.enter_async_context(http_client)
+
+            # Create Streamable HTTP transport.
+            transport = streamable_http_client(
+                settings.mcp_server_url,
+                http_client=http_client,
+            )
+
+            # Initialize MCP client.
+            self._client = await stack.enter_async_context(
+                Client(transport)
+            )
+
+            # Verify MCP server connectivity.
             await self._client.list_tools()
 
+            # Save resource stack after successful connection.
             self._stack = stack
 
         except Exception:
             await stack.aclose()
             self._client = None
+            self._stack = None
             raise
 
-    async def list_tools(self) -> list[Any]:
-        """Discover available MCP tools."""
+    # --------------------------------------------------
+    # Tool discovery
+    # --------------------------------------------------
+
+    async def list_tools(self):
 
         if self._client is None:
-            raise RuntimeError("MCP client is not connected.")
+            raise RuntimeError(
+                "MCP client is not connected."
+            )
 
         result = await self._client.list_tools()
 
         return result.tools
 
+    # --------------------------------------------------
+    # Tool execution
+    # --------------------------------------------------
+
     async def call_tool(
         self,
         name: str,
-        arguments: dict[str, Any] | None = None,
-    ) -> Any:
-        """Execute an MCP tool."""
+        arguments: dict | None = None,
+    ):
 
         if self._client is None:
-            raise RuntimeError("MCP client is not connected.")
+            raise RuntimeError(
+                "MCP client is not connected."
+            )
 
-        return await self._client.call_tool(
+        result = await self._client.call_tool(
             name,
             arguments or {},
         )
 
-    async def read_resource(self, uri: str) -> Any:
-        """Read an MCP resource."""
+        # Return the complete result for error inspection.
+        return result
+
+    # --------------------------------------------------
+    # Resource retrieval
+    # --------------------------------------------------
+
+    async def read_resource(self, uri: str):
 
         if self._client is None:
-            raise RuntimeError("MCP client is not connected.")
+            raise RuntimeError(
+                "MCP client is not connected."
+            )
 
         return await self._client.read_resource(uri)
+
+    # --------------------------------------------------
+    # Prompt retrieval
+    # --------------------------------------------------
 
     async def render_prompt(
         self,
         name: str,
         arguments: dict[str, str] | None = None,
-    ) -> Any:
-        """Retrieve a rendered MCP prompt."""
+    ):
 
         if self._client is None:
-            raise RuntimeError("MCP client is not connected.")
+            raise RuntimeError(
+                "MCP client is not connected."
+            )
 
         return await self._client.get_prompt(
             name,
             arguments or {},
         )
 
-    async def close(self) -> None:
-        """Close the MCP connection."""
+    # --------------------------------------------------
+    # Cleanup
+    # --------------------------------------------------
+
+    async def close(self):
 
         if self._stack is not None:
             await self._stack.aclose()
