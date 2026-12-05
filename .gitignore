@@ -17,6 +17,10 @@ env/
 .coverage
 htmlcov/
 
+# Ignore local integration test scripts
+tests/integration/test_mcp_connection.py
+tests/integration/test_recallo_*.py
+
 # Editors
 .vscode/
 .idea/
