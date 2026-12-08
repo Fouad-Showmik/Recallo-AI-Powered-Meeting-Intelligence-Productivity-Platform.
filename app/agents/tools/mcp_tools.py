@@ -5,6 +5,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from app.clients.mcp.client_manager import MCPClientManager
+from datetime import date
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,35 @@ def parse_mcp_response(result: Any) -> dict[str, Any]:
 # ============================================================
 # RECALLO MCP ADAPTER
 # ============================================================
+def validate_analytics_date_range(
+    start_date: str | None,
+    end_date: str | None,
+) -> None:
+    """Validate optional ISO date filters for analytics tools."""
 
+    for field_name, value in (
+        ("start_date", start_date),
+        ("end_date", end_date),
+    ):
+        if value is None:
+            continue
+
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"{field_name} must use YYYY-MM-DD format."
+            ) from exc
+
+        if parsed.isoformat() != value:
+            raise ValueError(
+                f"{field_name} must use YYYY-MM-DD format."
+            )
+
+    if start_date and end_date and start_date > end_date:
+        raise ValueError(
+            "start_date cannot be later than end_date."
+        )
 
 class RecalloMCPTools:
     """
@@ -340,6 +369,115 @@ class RecalloMCPTools:
                 "query": query,
                 "limit": limit,
             },
+        )
+
+
+    # ========================================================
+    # PRODUCTIVITY ANALYTICS
+    # ========================================================
+
+    async def get_analytics_overview(
+        self,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve the authenticated user's analytics overview."""
+
+        validate_analytics_date_range(start_date, end_date)
+
+        arguments = {}
+
+        if start_date:
+            arguments["start_date"] = start_date
+
+        if end_date:
+            arguments["end_date"] = end_date
+
+        return await self._call(
+            tool_name="get_analytics_overview",
+            arguments=arguments,
+        )
+
+    async def get_meeting_frequency(
+        self,
+        group_by: Literal["day", "week", "month"] = "week",
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve daily, weekly, or monthly meeting frequency."""
+
+        if group_by not in {"day", "week", "month"}:
+            raise ValueError(
+                "group_by must be day, week, or month."
+            )
+
+        validate_analytics_date_range(start_date, end_date)
+
+        arguments: dict[str, Any] = {
+            "group_by": group_by,
+        }
+
+        if start_date:
+            arguments["start_date"] = start_date
+
+        if end_date:
+            arguments["end_date"] = end_date
+
+        return await self._call(
+            tool_name="get_meeting_frequency",
+            arguments=arguments,
+        )
+
+    async def get_action_item_analytics(
+        self,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve action-item status and assignee workload analytics."""
+
+        validate_analytics_date_range(start_date, end_date)
+
+        arguments = {}
+
+        if start_date:
+            arguments["start_date"] = start_date
+
+        if end_date:
+            arguments["end_date"] = end_date
+
+        return await self._call(
+            tool_name="get_action_item_analytics",
+            arguments=arguments,
+        )
+
+    async def get_productivity_report(
+        self,
+        group_by: Literal["day", "week", "month"] = "week",
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve the combined productivity analytics report."""
+
+        if group_by not in {"day", "week", "month"}:
+            raise ValueError(
+                "group_by must be day, week, or month."
+            )
+
+        validate_analytics_date_range(start_date, end_date)
+
+        arguments: dict[str, Any] = {
+            "group_by": group_by,
+        }
+
+        if start_date:
+            arguments["start_date"] = start_date
+
+        if end_date:
+            arguments["end_date"] = end_date
+
+        return await self._call(
+            tool_name="get_productivity_report",
+            arguments=arguments,
         )
 
     # ========================================================

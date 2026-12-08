@@ -16,6 +16,10 @@ RequestIntent = Literal[
     "resolve_participant",
     "sync_rsvp",
     "meeting_question",
+    "analytics_overview",
+    "meeting_frequency",
+    "action_item_analytics",
+    "productivity_report",
     "general_conversation",
     "unknown",
 ]

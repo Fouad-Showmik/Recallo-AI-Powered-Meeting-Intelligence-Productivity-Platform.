@@ -3,7 +3,6 @@ from typing import Any, Literal, NotRequired, TypedDict
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-
 PostMeetingStatus = Literal[
     "pending",
     "processing",

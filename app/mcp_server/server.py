@@ -12,6 +12,9 @@ from app.mcp_server.tools.calendar_tools import (
 from app.mcp_server.tools.transcript_tools import (
     register_transcript_tools,
 )
+from app.mcp_server.tools.analytics_tools import (
+    register_analytics_tools,
+)
 
 mcp = MCPServer(
     settings.app_name,
@@ -86,6 +89,6 @@ def prepare_meeting_briefing(
 register_participant_tools(mcp)
 register_calendar_tools(mcp)
 register_transcript_tools(mcp)
-
+register_analytics_tools(mcp)
 # Streamable HTTP ASGI application.
 app = mcp.streamable_http_app()
