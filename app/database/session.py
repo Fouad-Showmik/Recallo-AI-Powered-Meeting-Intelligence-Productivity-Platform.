@@ -33,7 +33,7 @@ DATABASE_URL = normalize_database_url(
 
 engine = create_async_engine(
     DATABASE_URL,
-    echo=settings.app_debug,
+    echo=False,
     pool_pre_ping=True,
     pool_size=5,
     max_overflow=5,

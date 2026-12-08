@@ -38,6 +38,10 @@ async def mark_processing_failed_node(
         await mark_transcript_failed(
             db=runtime.context.db,
             transcript_id=transcript_id,
+            error_message=(
+                state.get("error_message")
+                or "Post-meeting processing failed."
+            ),
         )
 
     except Exception:

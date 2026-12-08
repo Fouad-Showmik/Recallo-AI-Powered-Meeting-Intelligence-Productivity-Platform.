@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 async def process_transcript(
     db: AsyncSession,
     transcript_id: UUID,
+    already_claimed: bool = False,
 ) -> dict[str, Any]:
     """
     Execute Recallo's post-meeting intelligence workflow.
@@ -36,6 +37,7 @@ async def process_transcript(
         final_state = await graph.ainvoke(
             {
                 "transcript_id": str(transcript_id),
+                "already_claimed": already_claimed,
             },
             context=runtime_context,
         )

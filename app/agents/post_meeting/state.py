@@ -1,6 +1,5 @@
-
 from dataclasses import dataclass
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,16 +12,18 @@ PostMeetingStatus = Literal[
     "skipped",
 ]
 
-#Input accepted when starting transcript processing.
+
 class PostMeetingInputState(TypedDict):
-
     transcript_id: str
+    already_claimed: NotRequired[bool]
 
-#State shared between post-meeting graph nodes.
+
 class PostMeetingState(TypedDict, total=False):
-
     transcript_id: str
     meeting_id: str
+
+    # Indicates whether a background worker has already claimed this transcript.
+    already_claimed: bool
 
     # Transcript information
     transcript_text: str
@@ -45,7 +46,7 @@ class PostMeetingState(TypedDict, total=False):
     decisions_count: int
     action_items_count: int
 
-#Dependencies supplied when executing the graph.
+
 @dataclass
 class PostMeetingRuntimeContext:
     db: AsyncSession

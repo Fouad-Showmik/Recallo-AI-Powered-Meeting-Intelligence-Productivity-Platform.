@@ -31,7 +31,10 @@ async def load_transcript_node(
     runtime: Runtime[PostMeetingRuntimeContext],
 ) -> dict:
     """
-    Claim a pending transcript and load its meeting context.
+    Load a transcript and its meeting context.
+
+    Manual processing claims the transcript here.
+    Background workers can pass an already-claimed transcript.
     """
 
     db = runtime.context.db
@@ -39,39 +42,73 @@ async def load_transcript_node(
     claimed = False
 
     try:
-        # 1. Atomically claim the transcript.
-        transcript = await claim_transcript_for_processing(
-            db=db,
-            transcript_id=transcript_id,
-        )
+        already_claimed = state.get("already_claimed", False)
 
-        if transcript is None:
-            existing = await get_transcript_by_id(
+        # 1. Claim the transcript or validate the worker's claim.
+        if already_claimed:
+            transcript = await get_transcript_by_id(
                 db=db,
                 transcript_id=transcript_id,
             )
 
-            if existing is None:
+            if transcript is None:
                 return {
                     "processing_status": "failed",
                     "error_message": "Transcript not found.",
                 }
 
-            return {
-                "meeting_id": (
-                    str(existing.meeting_id) if existing.meeting_id else None
-                ),
-                "processing_status": "skipped",
-                "error_message": (
-                    f"Transcript cannot be claimed. "
-                    f"Current status: {existing.processing_status}."
-                ),
-            }
+            if transcript.processing_status != "processing":
+                return {
+                    "meeting_id": (
+                        str(transcript.meeting_id)
+                        if transcript.meeting_id
+                        else None
+                    ),
+                    "processing_status": "skipped",
+                    "error_message": (
+                        "Transcript is no longer in processing status."
+                    ),
+                }
 
-        claimed = True
+            claimed = True
+
+        else:
+            transcript = await claim_transcript_for_processing(
+                db=db,
+                transcript_id=transcript_id,
+            )
+
+            if transcript is None:
+                existing = await get_transcript_by_id(
+                    db=db,
+                    transcript_id=transcript_id,
+                )
+
+                if existing is None:
+                    return {
+                        "processing_status": "failed",
+                        "error_message": "Transcript not found.",
+                    }
+
+                return {
+                    "meeting_id": (
+                        str(existing.meeting_id)
+                        if existing.meeting_id
+                        else None
+                    ),
+                    "processing_status": "skipped",
+                    "error_message": (
+                        "Transcript cannot be claimed. "
+                        f"Current status: {existing.processing_status}."
+                    ),
+                }
+
+            claimed = True
 
         if transcript.meeting_id is None:
-            raise ValueError("Transcript is not associated with a meeting.")
+            raise ValueError(
+                "Transcript is not associated with a meeting."
+            )
 
         # 2. Retrieve the associated meeting.
         meeting = await db.get(
@@ -91,8 +128,7 @@ async def load_transcript_node(
         meeting_title = meeting.title
         timezone = meeting.timezone or "Asia/Dhaka"
 
-        # Release the database read transaction before
-        # making external OpenAI API requests.
+        # Close the database transaction before external API calls.
         await db.commit()
 
         return {
@@ -121,6 +157,9 @@ async def load_transcript_node(
                 await mark_transcript_failed(
                     db=db,
                     transcript_id=transcript_id,
+                    error_message=(
+                        "Unable to load transcript for processing."
+                    ),
                 )
 
             except Exception:
@@ -133,7 +172,6 @@ async def load_transcript_node(
             "processing_status": "failed",
             "error_message": "Unable to load transcript for processing.",
         }
-
 
 async def extract_intelligence_node(
     state: PostMeetingState,

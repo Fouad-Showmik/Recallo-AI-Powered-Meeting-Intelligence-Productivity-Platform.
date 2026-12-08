@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     openai_embedding_model: str = "text-embedding-3-small"
     embedding_dimensions: int = 1536
 
+    # Transcript background worker
+    transcript_worker_poll_seconds: float = 5.0
+    transcript_worker_stale_after_seconds: int = 1800
+
     # Google OAuth
     google_client_id: str = ""
     google_client_secret: SecretStr = SecretStr("")

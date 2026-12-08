@@ -313,6 +313,36 @@ class RecalloMCPTools:
         )
 
     # ========================================================
+    # PERSISTENT MEETING MEMORY
+    # ========================================================
+
+    async def search_meeting_memory(
+        self,
+        query: str,
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """Search the authenticated user's previous meeting transcripts."""
+
+        query = query.strip()
+
+        if not query:
+            raise ValueError("Meeting memory search query cannot be empty.")
+
+        if len(query) > 2000:
+            raise ValueError("Search query cannot exceed 2000 characters.")
+
+        if not 1 <= limit <= 10:
+            raise ValueError("Search limit must be between 1 and 10.")
+
+        return await self._call(
+            tool_name="search_meeting_memory",
+            arguments={
+                "query": query,
+                "limit": limit,
+            },
+        )
+
+    # ========================================================
     # RSVP SYNCHRONIZATION
     # ========================================================
 

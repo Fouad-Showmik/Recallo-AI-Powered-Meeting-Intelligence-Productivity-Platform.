@@ -1,9 +1,9 @@
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from math import isfinite
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.models.intelligence import (
@@ -15,6 +15,26 @@ from app.database.models.intelligence import (
 from app.database.models.meeting import Meeting
 from app.database.models.transcript import Transcript
 from app.schemas.transcript import MeetingIntelligenceExtraction
+
+
+
+MAX_PROCESSING_ATTEMPTS = 5
+
+RETRY_DELAYS = (
+    timedelta(minutes=1),
+    timedelta(minutes=5),
+    timedelta(minutes=15),
+    timedelta(hours=1),
+)
+
+
+def get_retry_delay(attempts: int) -> timedelta | None:
+    """Return the retry delay, or None when attempts are exhausted."""
+
+    if attempts >= MAX_PROCESSING_ATTEMPTS:
+        return None
+
+    return RETRY_DELAYS[max(0, attempts - 1)]
 
 
 async def get_transcript_by_id(
@@ -30,47 +50,165 @@ async def claim_transcript_for_processing(
     db: AsyncSession,
     transcript_id: UUID,
 ) -> Transcript | None:
-    """
-    Atomically claim a matched transcript for processing.
+    """Atomically claim a matched transcript for processing."""
 
-    Only pending and failed transcripts can be claimed.
-    """
-
-    result = await db.execute(
-        update(Transcript)
-        .where(
-            Transcript.id == transcript_id,
-            Transcript.meeting_id.is_not(None),
-            Transcript.processing_status.in_(["pending", "failed"]),
+    try:
+        result = await db.execute(
+            update(Transcript)
+            .where(
+                Transcript.id == transcript_id,
+                Transcript.meeting_id.is_not(None),
+                Transcript.processing_status.in_(["pending", "failed"]),
+                Transcript.processing_attempts < MAX_PROCESSING_ATTEMPTS,
+                or_(
+                    Transcript.next_retry_at.is_(None),
+                    Transcript.next_retry_at <= func.now(),
+                ),
+            )
+            .values(
+                processing_status="processing",
+                processing_attempts=Transcript.processing_attempts + 1,
+                processing_started_at=func.now(),
+                processing_completed_at=None,
+                next_retry_at=None,
+                processing_error=None,
+            )
+            .returning(Transcript.id)
         )
-        .values(processing_status="processing")
-        .returning(Transcript.id)
-    )
 
-    claimed_id = result.scalar_one_or_none()
+        claimed_id = result.scalar_one_or_none()
+        await db.commit()
 
-    await db.commit()
+        if claimed_id is None:
+            return None
 
-    if claimed_id is None:
-        return None
+        return await get_transcript_by_id(db, claimed_id)
 
-    return await get_transcript_by_id(db, claimed_id)
+    except Exception:
+        await db.rollback()
+        raise
+
+async def claim_transcript_batch(
+    db: AsyncSession,
+    batch_size: int = 1,
+    stale_after_seconds: int = 1800,
+) -> list[UUID]:
+    """
+    Recover stale processing jobs and atomically claim due transcripts.
+
+    SKIP LOCKED allows multiple worker processes to consume
+    the same PostgreSQL queue without claiming the same job.
+    """
+
+    now = datetime.now(timezone.utc)
+    stale_cutoff = now - timedelta(seconds=stale_after_seconds)
+
+    try:
+        # 1. Recover jobs abandoned by a stopped or crashed worker.
+        stale_result = await db.scalars(
+            select(Transcript)
+            .where(
+                Transcript.processing_status == "processing",
+                Transcript.processing_started_at.is_not(None),
+                Transcript.processing_started_at <= stale_cutoff,
+            )
+            .order_by(Transcript.processing_started_at.asc())
+            .limit(20)
+            .with_for_update(skip_locked=True)
+        )
+
+        stale_transcripts = stale_result.all()
+
+        for transcript in stale_transcripts:
+            retry_delay = get_retry_delay(
+                transcript.processing_attempts
+            )
+
+            transcript.processing_status = "failed"
+            transcript.processing_error = (
+                "Processing lease expired before the job completed."
+            )
+            transcript.next_retry_at = (
+                now + retry_delay
+                if retry_delay is not None
+                else None
+            )
+
+        await db.flush()
+
+        # 2. Lock due transcripts. Other workers skip locked rows.
+        result = await db.scalars(
+            select(Transcript)
+            .where(
+                Transcript.meeting_id.is_not(None),
+                Transcript.processing_status.in_(["pending", "failed"]),
+                Transcript.processing_attempts < MAX_PROCESSING_ATTEMPTS,
+                or_(
+                    Transcript.next_retry_at.is_(None),
+                    Transcript.next_retry_at <= now,
+                ),
+            )
+            .order_by(Transcript.received_at.asc())
+            .limit(max(1, batch_size))
+            .with_for_update(skip_locked=True)
+        )
+
+        transcripts = result.all()
+
+        # 3. Claim all selected jobs in this transaction.
+        claimed_ids: list[UUID] = []
+
+        for transcript in transcripts:
+            transcript.processing_status = "processing"
+            transcript.processing_attempts += 1
+            transcript.processing_started_at = now
+            transcript.processing_completed_at = None
+            transcript.next_retry_at = None
+            transcript.processing_error = None
+
+            claimed_ids.append(transcript.id)
+
+        await db.commit()
+
+        return claimed_ids
+
+    except Exception:
+        await db.rollback()
+        raise
 
 
 async def mark_transcript_failed(
     db: AsyncSession,
     transcript_id: UUID,
+    error_message: str | None = None,
 ) -> None:
-    """Mark an actively processing transcript as failed."""
+    """Mark processing as failed and schedule a retry when attempts remain."""
 
     try:
-        await db.execute(
-            update(Transcript)
-            .where(
-                Transcript.id == transcript_id,
-                Transcript.processing_status == "processing",
-            )
-            .values(processing_status="failed")
+        # Ensure the session is usable before recording the failure.
+        await db.rollback()
+
+        transcript = await db.scalar(
+            select(Transcript)
+            .where(Transcript.id == transcript_id)
+            .with_for_update()
+        )
+
+        if transcript is None or transcript.processing_status != "processing":
+            await db.commit()
+            return
+
+        attempts = transcript.processing_attempts
+        retry_delay = get_retry_delay(attempts)
+
+        transcript.processing_status = "failed"
+        transcript.processing_error = (
+            (error_message or "Processing failed.")[:2000]
+        )
+        transcript.next_retry_at = (
+            datetime.now(timezone.utc) + retry_delay
+            if retry_delay is not None
+            else None
         )
 
         await db.commit()
@@ -303,6 +441,9 @@ async def save_meeting_intelligence(
 
         # 7. Mark the entire processing operation complete.
         transcript.processing_status = "completed"
+        transcript.processing_completed_at = datetime.now(timezone.utc)
+        transcript.next_retry_at = None
+        transcript.processing_error = None
 
         await db.commit()
 

@@ -5,11 +5,14 @@ from uuid import UUID, uuid4
 from sqlalchemy import (
     DateTime,
     ForeignKey,
+    Index,
+    Integer,
     String,
     Text,
     Uuid,
-    func,
     UniqueConstraint,
+    func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -23,6 +26,12 @@ class Transcript(Base):
             "owner_id",
             "provider_fingerprint",
             name="uq_transcript_owner_fingerprint",
+        ),
+        Index(
+            "ix_transcripts_processing_queue",
+            "processing_status",
+            "next_retry_at",
+            "received_at",
         ),
     )
 
@@ -91,6 +100,33 @@ class Transcript(Base):
         String(40),
         default="pending",
         nullable=False,
+    )
+
+    processing_attempts: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+
+    processing_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    processing_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    processing_error: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
     )
 
     received_at: Mapped[datetime] = mapped_column(
