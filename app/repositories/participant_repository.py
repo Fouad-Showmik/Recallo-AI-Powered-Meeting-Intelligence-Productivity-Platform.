@@ -1,10 +1,11 @@
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.models.participant import Participant
 from app.database.models.meeting import Meeting, MeetingAttendee
+
 
 # Find a participant by email in the user's directory.
 async def get_by_email(
@@ -21,6 +22,7 @@ async def get_by_email(
     )
 
     return result.scalar_one_or_none()
+
 
 # Search the user's Participant Directory by display name.
 async def search_by_name(
@@ -45,9 +47,11 @@ async def search_by_name(
 
     return list(result.scalars().all())
 
-#Search attendees from the user's previous Google Calendar events.
 
-#These are candidate matches, not verified identities.
+# Search attendees from the user's previous Google Calendar events.
+
+
+# These are candidate matches, not verified identities.
 async def search_historical_attendees(
     db: AsyncSession,
     owner_id: UUID,
@@ -69,9 +73,7 @@ async def search_historical_attendees(
         .where(
             Meeting.owner_id == owner_id,
             MeetingAttendee.display_name.is_not(None),
-            func.lower(
-                MeetingAttendee.display_name
-            ).contains(
+            func.lower(MeetingAttendee.display_name).contains(
                 normalized_name,
                 autoescape=True,
             ),
@@ -80,6 +82,7 @@ async def search_historical_attendees(
     )
 
     return list(result.all())
+
 
 # Save a participant in the user's directory.
 async def create(
@@ -98,3 +101,82 @@ async def create(
         raise
 
     return participant
+
+
+async def list_owned_participants(
+    db: AsyncSession,
+    owner_id: UUID,
+    search: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+):
+    """List the authenticated user's participant directory."""
+
+    filters = [Participant.owner_id == owner_id]
+
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        filters.append(
+            (Participant.display_name.ilike(pattern))
+            | (Participant.email.ilike(pattern))
+        )
+
+    total = int(
+        await db.scalar(select(func.count(Participant.id)).where(*filters)) or 0
+    )
+
+    result = await db.execute(
+        select(
+            Participant,
+            func.count(func.distinct(Meeting.id)).label("meeting_count"),
+        )
+        .outerjoin(
+            MeetingAttendee,
+            or_(
+                MeetingAttendee.participant_id == Participant.id,
+                func.lower(MeetingAttendee.email) == Participant.normalized_email,
+            ),
+        )
+        .outerjoin(
+            Meeting,
+            and_(
+                Meeting.id == MeetingAttendee.meeting_id,
+                Meeting.owner_id == owner_id,
+            ),
+        )
+        .where(*filters)
+        .group_by(Participant.id)
+        .order_by(func.lower(Participant.display_name).asc())
+        .offset(offset)
+        .limit(limit)
+    )
+
+    return result.all(), total
+
+
+async def get_owned_participant(
+    db: AsyncSession,
+    owner_id: UUID,
+    participant_id: UUID,
+) -> Participant | None:
+    return await db.scalar(
+        select(Participant).where(
+            Participant.id == participant_id,
+            Participant.owner_id == owner_id,
+        )
+    )
+
+
+async def delete_owned_participant(
+    db: AsyncSession,
+    owner_id: UUID,
+    participant_id: UUID,
+) -> bool:
+    result = await db.execute(
+        delete(Participant).where(
+            Participant.id == participant_id,
+            Participant.owner_id == owner_id,
+        )
+    )
+    await db.commit()
+    return bool(result.rowcount)

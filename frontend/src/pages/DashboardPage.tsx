@@ -1,73 +1,72 @@
 import { useCallback, useEffect, useState } from "react";
-
 import {
     Activity,
+    ArrowRight,
     CalendarDays,
+    CheckCircle2,
     Clock3,
-    FileCheck2,
+    FileText,
     ListChecks,
     RefreshCw,
-    Users,
 } from "lucide-react";
-
+import { Link } from "react-router-dom";
 import type { LucideIcon } from "lucide-react";
 
-import {
-    Bar,
-    BarChart,
-    CartesianGrid,
-    ResponsiveContainer,
-    Tooltip,
-    XAxis,
-    YAxis,
-} from "recharts";
-
-import {
-    getActionItemAnalytics,
-    getAnalyticsOverview,
-    getMeetingFrequency,
-} from "../api/analytics";
-
+import { getAnalyticsOverview } from "../api/analytics";
+import { listActionItems } from "../api/actionItems";
+import type { ActionItem } from "../api/actionItems";
+import { listMeetings } from "../api/meetings";
+import { listTranscripts } from "../api/transcripts";
+import type { Meeting, AnalyticsOverview } from "../types/api";
+import type { TranscriptListItem } from "../api/transcripts";
 import { useAuth } from "../hooks/useAuth";
-
-import type {
-    ActionItemAnalytics,
-    AnalyticsOverview,
-    MeetingFrequency,
-} from "../types/api";
 
 interface DashboardData {
     overview: AnalyticsOverview;
-    frequency: MeetingFrequency;
-    actionItems: ActionItemAnalytics;
+    upcomingMeetings: Meeting[];
+    recentTranscripts: TranscriptListItem[];
+    openActionItems: ActionItem[];
 }
 
-interface DashboardPageProps {
-    title?: string;
-    subtitle?: string;
-}
-
-interface MetricCardProps {
-    label: string;
-    value: string;
-    detail: string;
-    icon: LucideIcon;
-    iconClass: string;
+function formatDateTime(value: string, timezone: string): string {
+    return new Intl.DateTimeFormat(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+        timeZone: timezone,
+    }).format(new Date(value));
 }
 
 function formatDate(value: string): string {
-    return new Intl.DateTimeFormat("en-US", {
+    return new Intl.DateTimeFormat(undefined, {
         day: "numeric",
         month: "short",
         year: "numeric",
     }).format(new Date(`${value}T12:00:00`));
 }
 
-function formatShortDate(value: string): string {
-    return new Intl.DateTimeFormat("en-US", {
-        day: "numeric",
-        month: "short",
-    }).format(new Date(`${value}T12:00:00`));
+async function fetchDashboardData(): Promise<DashboardData> {
+    const [overview, meetingResponse, transcriptResponse, actionResponse] = await Promise.all([
+        getAnalyticsOverview(),
+        listMeetings(),
+        listTranscripts(),
+        listActionItems(),
+    ]);
+
+    const now = Date.now();
+    const orderedMeetings = [...meetingResponse.items].sort(
+        (a, b) => new Date(a.start_at).getTime() - new Date(b.start_at).getTime(),
+    );
+    const upcomingMeetings = orderedMeetings.filter(
+        (meeting) => meeting.status === "scheduled" && new Date(meeting.start_at).getTime() >= now,
+    ).slice(0, 5);
+    return {
+        overview,
+        upcomingMeetings,
+        recentTranscripts: transcriptResponse.items.slice(0, 5),
+        openActionItems: actionResponse.items
+            .filter((item) => item.status === "open" || item.status === "in_progress")
+            .slice(0, 5),
+    };
 }
 
 function MetricCard({
@@ -75,570 +74,119 @@ function MetricCard({
     value,
     detail,
     icon: Icon,
-    iconClass,
-}: MetricCardProps) {
+    tone,
+}: {
+    label: string;
+    value: string;
+    detail: string;
+    icon: LucideIcon;
+    tone: string;
+}) {
     return (
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md">
-            <div className="flex items-start justify-between">
-                <div>
-                    <p className="text-sm font-medium text-slate-500">
-                        {label}
-                    </p>
-
-                    <p className="mt-3 text-3xl font-bold tracking-tight text-slate-900">
-                        {value}
-                    </p>
-                </div>
-
-                <div className={`rounded-xl p-3 ${iconClass}`}>
-                    <Icon size={21} />
-                </div>
-            </div>
-
-            <p className="mt-4 text-xs text-slate-500">
-                {detail}
-            </p>
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex items-start justify-between"><div><p className="text-sm font-medium text-slate-500">{label}</p><p className="mt-3 text-3xl font-bold tracking-tight text-slate-900">{value}</p></div><div className={`rounded-xl p-3 ${tone}`}><Icon size={21} /></div></div>
+            <p className="mt-4 text-xs text-slate-500">{detail}</p>
         </div>
     );
-}
-
-async function fetchDashboardData(): Promise<DashboardData> {
-  const [overview, frequency, actionItems] = await Promise.all([
-    getAnalyticsOverview(),
-    getMeetingFrequency("week"),
-    getActionItemAnalytics(),
-  ]);
-
-  return {
-    overview,
-    frequency,
-    actionItems,
-  };
 }
 
 function LoadingDashboard() {
-    return (
-        <div className="animate-pulse space-y-7">
-            <div className="h-20 rounded-2xl bg-slate-200" />
-
-            <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
-                {Array.from({ length: 4 }).map((_, index) => (
-                    <div
-                        key={index}
-                        className="h-36 rounded-2xl bg-slate-200"
-                    />
-                ))}
-            </div>
-
-            <div className="grid gap-5 xl:grid-cols-3">
-                <div className="h-80 rounded-2xl bg-slate-200 xl:col-span-2" />
-                <div className="h-80 rounded-2xl bg-slate-200" />
-            </div>
-        </div>
-    );
+    return <div className="animate-pulse space-y-6"><div className="h-20 rounded-2xl bg-slate-200" /><div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{Array.from({ length: 4 }).map((_, index) => <div key={index} className="h-36 rounded-2xl bg-slate-200" />)}</div><div className="grid gap-5 xl:grid-cols-2"><div className="h-72 rounded-2xl bg-slate-200" /><div className="h-72 rounded-2xl bg-slate-200" /></div></div>;
 }
 
-export default function DashboardPage({
-    title,
-    subtitle,
-}: DashboardPageProps) {
-    const { user } = useAuth();
+function PanelHeading({ title, to }: { title: string; to: string }) {
+    return <div className="flex items-center justify-between gap-3"><h2 className="text-lg font-bold text-slate-900">{title}</h2><Link to={to} className="inline-flex items-center gap-1 text-sm font-semibold text-indigo-600 hover:text-indigo-700">View all <ArrowRight size={15} /></Link></div>;
+}
 
+function transcriptStatus(status: string): string {
+    if (status === "completed") return "bg-emerald-50 text-emerald-700";
+    if (status === "failed") return "bg-red-50 text-red-700";
+    if (status === "processing") return "bg-blue-50 text-blue-700";
+    return "bg-amber-50 text-amber-700";
+}
+
+export default function DashboardPage() {
+    const { user } = useAuth();
     const [data, setData] = useState<DashboardData | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
 
     const loadDashboard = useCallback(async () => {
-    try {
-        const dashboardData = await fetchDashboardData();
-
-        setData(dashboardData);
-        setError(null);
-    } catch (err) {
-        setError(
-        err instanceof Error
-            ? err.message
-            : "Unable to load dashboard analytics.",
-        );
-    } finally {
-        setLoading(false);
-    }
+        try {
+            const response = await fetchDashboardData();
+            setData(response);
+            setError(null);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : "Unable to load your workspace.");
+        } finally {
+            setLoading(false);
+        }
     }, []);
 
     useEffect(() => {
-    let active = true;
-
-    fetchDashboardData()
-        .then((dashboardData) => {
-        if (!active) return;
-
-        setData(dashboardData);
-        setError(null);
-        })
-        .catch((err: unknown) => {
-        if (!active) return;
-
-        setError(
-            err instanceof Error
-            ? err.message
-            : "Unable to load dashboard analytics.",
-        );
-        })
-        .finally(() => {
-        if (active) {
-            setLoading(false);
-        }
-        });
-
-    return () => {
-        active = false;
-    };
+        let active = true;
+        fetchDashboardData()
+            .then((response) => {
+                if (active) {
+                    setData(response);
+                    setError(null);
+                }
+            })
+            .catch((err: unknown) => {
+                if (active) setError(err instanceof Error ? err.message : "Unable to load your workspace.");
+            })
+            .finally(() => {
+                if (active) setLoading(false);
+            });
+        return () => { active = false; };
     }, []);
 
-    useEffect(() => {
-    let active = true;
-
-    fetchDashboardData()
-        .then((dashboardData) => {
-        if (!active) return;
-
-        setData(dashboardData);
-        setError(null);
-        })
-        .catch((err: unknown) => {
-        if (!active) return;
-
-        setError(
-            err instanceof Error
-            ? err.message
-            : "Unable to load dashboard analytics.",
-        );
-        })
-        .finally(() => {
-        if (active) {
-            setLoading(false);
-        }
-        });
-
-    return () => {
-        active = false;
-    };
-    }, []);
-
-    const firstName =
-        user?.display_name?.trim().split(/\s+/)[0] || "there";
-
-    const pageTitle = title ?? `Welcome back, ${firstName}`;
-
-    const pageSubtitle =
-        subtitle ??
-        "Here's an overview of your meetings and productivity.";
-
-    const chartData =
-        data?.frequency.points.map((point) => ({
-            ...point,
-            bucketLabel: formatShortDate(point.bucket),
-        })) ?? [];
-
-    const maxWorkload = Math.max(
-        1,
-        ...(data?.actionItems.assignee_workload.map(
-            (item) => item.total,
-        ) ?? [1]),
-    );
-
-    if (loading && !data) {
-        return <LoadingDashboard />;
-    }
-
-    if (error && !data) {
-        return (
-            <div className="rounded-2xl border border-red-200 bg-white p-8 text-center">
-                <Activity className="mx-auto text-red-500" size={32} />
-
-                <h2 className="mt-4 text-lg font-semibold text-slate-900">
-                    Unable to load dashboard
-                </h2>
-
-                <p className="mt-2 text-sm text-slate-500">
-                    {error}
-                </p>
-
-                <button
-                    type="button"
-                    onClick={() => {
-                        setLoading(true);
-                        setError(null);
-                        void loadDashboard();
-                    }}
-                    className="mt-6 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white hover:bg-indigo-700"
-                >
-                    Try again
-                </button>
-            </div>
-        );
-    }
+    if (loading && !data) return <LoadingDashboard />;
 
     if (!data) {
-        return null;
+        return <div className="rounded-2xl border border-red-200 bg-white p-8 text-center"><Activity className="mx-auto text-red-500" size={30} /><h2 className="mt-4 font-semibold text-slate-900">Unable to load workspace</h2><p className="mt-2 text-sm text-slate-500">{error ?? "Something went wrong."}</p><button type="button" onClick={() => { setLoading(true); void loadDashboard(); }} className="mt-5 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white">Try again</button></div>;
     }
 
-    const { overview, actionItems } = data;
-
-    const metrics: MetricCardProps[] = [
-        {
-            label: "Total meetings",
-            value: overview.total_meetings.toLocaleString(),
-            detail: `${overview.past_meetings} past · ${overview.upcoming_meetings} upcoming`,
-            icon: CalendarDays,
-            iconClass: "bg-indigo-50 text-indigo-600",
-        },
-        {
-            label: "Average duration",
-            value:
-                overview.average_scheduled_duration_minutes !== null
-                    ? `${overview.average_scheduled_duration_minutes} min`
-                    : "—",
-            detail: "Average scheduled meeting duration",
-            icon: Clock3,
-            iconClass: "bg-blue-50 text-blue-600",
-        },
-        {
-            label: "Completed transcripts",
-            value: overview.completed_transcripts.toLocaleString(),
-            detail: `${overview.total_transcripts} total transcripts`,
-            icon: FileCheck2,
-            iconClass: "bg-emerald-50 text-emerald-600",
-        },
-        {
-            label: "Open action items",
-            value: overview.open_action_items.toLocaleString(),
-            detail: `${overview.overdue_action_items} overdue`,
-            icon: ListChecks,
-            iconClass: "bg-amber-50 text-amber-600",
-        },
-    ];
+    const firstName = user?.display_name?.trim().split(/\s+/)[0] || "there";
+    const { overview } = data;
+    const timezone = user?.timezone ?? "Asia/Dhaka";
 
     return (
-        <div className="space-y-8">
-            {/* Page heading */}
-            <section className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-                <div>
-                    <p className="text-sm font-semibold text-indigo-600">
-                        YOUR WORKSPACE
-                    </p>
-
-                    <h1 className="mt-2 text-3xl font-bold tracking-tight text-slate-900">
-                        {pageTitle}
-                    </h1>
-
-                    <p className="mt-2 text-sm text-slate-500">
-                        {pageSubtitle}
-                    </p>
-
-                    <p className="mt-2 text-xs text-slate-400">
-                        Reporting period: {formatDate(overview.start_date)} –{" "}
-                        {formatDate(overview.end_date)}
-                        {" · "}
-                        {user?.timezone ?? "Asia/Dhaka"}
-                    </p>
-                </div>
-
-                <button
-                    type="button"
-                    onClick={() => {
-                        setLoading(true);
-                        setError(null);
-                        void loadDashboard();
-                    }}
-                    disabled={loading}
-                    className="flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:cursor-wait disabled:opacity-60"
-                >
-                    <RefreshCw
-                        size={16}
-                        className={loading ? "animate-spin" : ""}
-                    />
-                    Refresh data
-                </button>
+        <div className="space-y-7">
+            <section className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+                <div><p className="text-sm font-semibold text-indigo-600">YOUR WORKSPACE</p><h1 className="mt-2 text-3xl font-bold tracking-tight text-slate-900">Welcome back, {firstName}</h1><p className="mt-2 text-sm text-slate-500">Your next meetings and latest meeting intelligence, in one place.</p><p className="mt-2 text-xs text-slate-400">Reporting period: {formatDate(overview.start_date)} – {formatDate(overview.end_date)}</p></div>
+                <button type="button" onClick={() => { setLoading(true); void loadDashboard(); }} disabled={loading} className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-60"><RefreshCw size={16} className={loading ? "animate-spin" : ""} />Refresh data</button>
             </section>
 
-            {error && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-                    The latest refresh failed. The displayed values are from
-                    the previous successful response.
-                </div>
-            )}
+            {error && <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">The latest refresh failed. Showing the previous successful data.</div>}
 
-            {/* KPI cards */}
-            <section className="grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
-                {metrics.map((metric) => (
-                    <MetricCard key={metric.label} {...metric} />
-                ))}
+            <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                <MetricCard label="Meetings" value={overview.total_meetings.toLocaleString()} detail={`${overview.upcoming_meetings} upcoming · ${overview.past_meetings} past`} icon={CalendarDays} tone="bg-indigo-50 text-indigo-600" />
+                <MetricCard label="Completed transcripts" value={overview.completed_transcripts.toLocaleString()} detail={`${overview.total_transcripts} transcripts in the reporting period`} icon={FileText} tone="bg-emerald-50 text-emerald-600" />
+                <MetricCard label="Open action items" value={overview.open_action_items.toLocaleString()} detail="Tasks waiting for follow-up" icon={ListChecks} tone="bg-amber-50 text-amber-600" />
+                <MetricCard label="Overdue tasks" value={overview.overdue_action_items.toLocaleString()} detail="Open tasks past their deadline" icon={Clock3} tone="bg-rose-50 text-rose-600" />
             </section>
 
-            {/* Charts and workload */}
-            <section className="grid gap-6 xl:grid-cols-3">
-                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6 xl:col-span-2">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div>
-                            <h2 className="text-lg font-bold text-slate-900">
-                                Meeting frequency
-                            </h2>
-
-                            <p className="mt-1 text-sm text-slate-500">
-                                Meetings grouped by week
-                            </p>
-                        </div>
-
-                        <span className="rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700">
-                            Weekly
-                        </span>
+            <section className="grid gap-5 xl:grid-cols-2">
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                    <PanelHeading title="Upcoming meetings" to="/meetings" />
+                    <div className="mt-4 divide-y divide-slate-100">
+                        {data.upcomingMeetings.length ? data.upcomingMeetings.map((meeting) => <div key={meeting.id} className="flex items-start gap-3 py-4 first:pt-1"><div className="rounded-xl bg-indigo-50 p-2.5 text-indigo-600"><CalendarDays size={18} /></div><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-slate-900">{meeting.title}</p><p className="mt-1 text-xs text-slate-500">{formatDateTime(meeting.start_at, timezone)} · {meeting.attendees.length} attendees</p></div><span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-700">Scheduled</span></div>) : <p className="py-9 text-center text-sm text-slate-500">No upcoming meetings. Your scheduled meetings will appear here.</p>}
                     </div>
-
-                    <div className="mt-7 h-[280px] w-full">
-                        {chartData.length > 0 ? (
-                            <ResponsiveContainer width="100%" height="100%">
-                                <BarChart
-                                    data={chartData}
-                                    margin={{
-                                        top: 10,
-                                        right: 10,
-                                        left: -18,
-                                        bottom: 5,
-                                    }}
-                                >
-                                    <CartesianGrid
-                                        stroke="#e2e8f0"
-                                        strokeDasharray="4 4"
-                                        vertical={false}
-                                    />
-
-                                    <XAxis
-                                        dataKey="bucketLabel"
-                                        axisLine={false}
-                                        tickLine={false}
-                                        tick={{ fill: "#64748b", fontSize: 12 }}
-                                        dy={10}
-                                    />
-
-                                    <YAxis
-                                        allowDecimals={false}
-                                        axisLine={false}
-                                        tickLine={false}
-                                        tick={{ fill: "#64748b", fontSize: 12 }}
-                                    />
-
-                                    <Tooltip
-                                        cursor={{ fill: "#eef2ff" }}
-                                        formatter={(value) => [
-                                            `${value ?? 0} meetings`,
-                                            "Meeting count",
-                                        ]}
-                                        labelFormatter={(label) =>
-                                            `Week starting ${label}`
-                                        }
-                                        contentStyle={{
-                                            borderRadius: 12,
-                                            border: "1px solid #e2e8f0",
-                                            boxShadow: "0 8px 25px rgba(15,23,42,0.08)",
-                                        }}
-                                    />
-
-                                    <Bar
-                                        dataKey="meeting_count"
-                                        name="Meetings"
-                                        fill="#4f46e5"
-                                        radius={[7, 7, 0, 0]}
-                                        maxBarSize={58}
-                                    />
-                                </BarChart>
-                            </ResponsiveContainer>
-                        ) : (
-                            <div className="flex h-full items-center justify-center text-sm text-slate-400">
-                                No meeting frequency data for this period.
-                            </div>
-                        )}
-                    </div>
-
-                    <p className="mt-2 text-xs text-slate-400">
-                        Each weekly bucket represents the week starting on Monday.
-                    </p>
                 </div>
 
-                {/* Assignee workload */}
-                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-                    <div className="flex items-center gap-3">
-                        <div className="rounded-xl bg-amber-50 p-3 text-amber-600">
-                            <Users size={20} />
-                        </div>
-
-                        <div>
-                            <h2 className="text-lg font-bold text-slate-900">
-                                Action-item workload
-                            </h2>
-
-                            <p className="text-sm text-slate-500">
-                                By assignee
-                            </p>
-                        </div>
-                    </div>
-
-                    <div className="mt-8 space-y-7">
-                        {actionItems.assignee_workload.length > 0 ? (
-                            actionItems.assignee_workload.map((assignee) => {
-                                const progress =
-                                    (assignee.total / maxWorkload) * 100;
-
-                                return (
-                                    <div key={assignee.assignee_email ?? assignee.assignee_name}>
-                                        <div className="flex items-center justify-between gap-3">
-                                            <div className="min-w-0">
-                                                <p className="truncate text-sm font-semibold text-slate-800">
-                                                    {assignee.assignee_name || "Unassigned"}
-                                                </p>
-
-                                                <p className="mt-1 text-xs text-slate-500">
-                                                    {assignee.open} open ·{" "}
-                                                    {assignee.completed} completed
-                                                </p>
-                                            </div>
-
-                                            <span className="shrink-0 text-xl font-bold text-slate-900">
-                                                {assignee.total}
-                                            </span>
-                                        </div>
-
-                                        <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100">
-                                            <div
-                                                className="h-full rounded-full bg-indigo-500 transition-all"
-                                                style={{ width: `${progress}%` }}
-                                            />
-                                        </div>
-                                    </div>
-                                );
-                            })
-                        ) : (
-                            <p className="text-sm text-slate-400">
-                                No assignee workload data available.
-                            </p>
-                        )}
-                    </div>
-
-                    <div className="mt-8 rounded-xl bg-slate-50 p-4">
-                        <div className="flex justify-between text-sm">
-                            <span className="text-slate-500">Total action items</span>
-                            <strong>{actionItems.total}</strong>
-                        </div>
-
-                        <div className="mt-3 flex justify-between text-sm">
-                            <span className="text-slate-500">Overdue</span>
-                            <strong className="text-red-600">
-                                {actionItems.overdue}
-                            </strong>
-                        </div>
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                    <PanelHeading title="Recent transcripts" to="/transcripts" />
+                    <div className="mt-4 divide-y divide-slate-100">
+                        {data.recentTranscripts.length ? data.recentTranscripts.map((transcript) => <div key={transcript.id} className="flex items-start gap-3 py-4 first:pt-1"><div className="rounded-xl bg-slate-100 p-2.5 text-slate-600"><FileText size={18} /></div><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-slate-900">{transcript.meeting_title}</p><p className="mt-1 line-clamp-2 text-xs text-slate-500">{transcript.summary_text || "Summary will be available after processing."}</p></div><span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold ${transcriptStatus(transcript.processing_status)}`}>{transcript.processing_status.replaceAll("_", " ")}</span></div>) : <p className="py-9 text-center text-sm text-slate-500">No transcripts received yet.</p>}
                     </div>
                 </div>
             </section>
 
-            {/* Operational summary */}
-            <section className="grid gap-6 lg:grid-cols-2">
-                <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-                    <h2 className="text-lg font-bold text-slate-900">
-                        Meeting status
-                    </h2>
-
-                    <div className="mt-6 grid grid-cols-2 gap-4">
-                        {[
-                            {
-                                label: "Past",
-                                value: overview.past_meetings,
-                            },
-                            {
-                                label: "Upcoming",
-                                value: overview.upcoming_meetings,
-                            },
-                            {
-                                label: "Ongoing",
-                                value: overview.ongoing_meetings,
-                            },
-                            {
-                                label: "Cancelled",
-                                value: overview.cancelled_meetings,
-                            },
-                        ].map((item) => (
-                            <div
-                                key={item.label}
-                                className="rounded-xl bg-slate-50 p-4"
-                            >
-                                <p className="text-sm text-slate-500">
-                                    {item.label}
-                                </p>
-                                <p className="mt-2 text-2xl font-bold text-slate-900">
-                                    {item.value}
-                                </p>
-                            </div>
-                        ))}
-                    </div>
-                </div>
-
-                <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-                    <h2 className="text-lg font-bold text-slate-900">
-                        Transcript processing
-                    </h2>
-
-                    <p className="mt-1 text-sm text-slate-500">
-                        Current processing status
-                    </p>
-
-                    <div className="mt-7 space-y-5">
-                        {[
-                            {
-                                label: "Completed",
-                                value: overview.completed_transcripts,
-                                color: "bg-emerald-500",
-                            },
-                            {
-                                label: "Processing",
-                                value: overview.processing_transcripts,
-                                color: "bg-blue-500",
-                            },
-                            {
-                                label: "Failed",
-                                value: overview.failed_transcripts,
-                                color: "bg-red-500",
-                            },
-                            {
-                                label: "Other",
-                                value: overview.other_transcripts,
-                                color: "bg-slate-400",
-                            },
-                        ].map((item) => {
-                            const percentage =
-                                overview.total_transcripts > 0
-                                    ? (item.value / overview.total_transcripts) * 100
-                                    : 0;
-
-                            return (
-                                <div key={item.label}>
-                                    <div className="mb-2 flex items-center justify-between text-sm">
-                                        <span className="font-medium text-slate-600">
-                                            {item.label}
-                                        </span>
-                                        <strong className="text-slate-900">
-                                            {item.value}
-                                        </strong>
-                                    </div>
-
-                                    <div className="h-2 overflow-hidden rounded-full bg-slate-100">
-                                        <div
-                                            className={`h-full rounded-full ${item.color}`}
-                                            style={{ width: `${percentage}%` }}
-                                        />
-                                    </div>
-                                </div>
-                            );
-                        })}
-                    </div>
+            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                <PanelHeading title="Action items needing attention" to="/action-items" />
+                <div className="mt-4 divide-y divide-slate-100">
+                    {data.openActionItems.length ? data.openActionItems.map((item: ActionItem) => <div key={item.id} className="flex flex-col gap-2 py-3 first:pt-1 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><p className="text-sm font-semibold text-slate-900">{item.description}</p><p className="mt-1 text-xs text-slate-500">{item.meeting_title} · {item.assignee_name || "Unassigned"}</p></div><span className={`w-fit rounded-full px-2.5 py-1 text-xs font-semibold ${item.status === "in_progress" ? "bg-blue-50 text-blue-700" : "bg-amber-50 text-amber-700"}`}>{item.status === "in_progress" ? "In progress" : "Open"}</span></div>) : <div className="flex items-center gap-2 py-8 text-sm text-slate-500"><CheckCircle2 size={17} className="text-emerald-600" />No outstanding action items.</div>}
                 </div>
             </section>
         </div>

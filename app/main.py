@@ -18,6 +18,8 @@ from app.api.routes.webhooks import router as webhooks_router
 from app.api.routes.analytics import router as analytics_router
 from app.api.routes.meetings import router as meetings_router
 from app.api.routes.transcripts import router as transcripts_router
+from app.api.routes.action_items import router as action_items_router
+from app.api.routes.meeting_memory import router as meeting_memory_router
 from app.workers.transcript_worker import run_worker
 import logging
 
@@ -106,7 +108,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_origin],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type"],
 )
 
@@ -153,6 +155,16 @@ app.include_router(
 
 app.include_router(
     transcripts_router,
+    prefix=settings.api_prefix,
+)
+
+app.include_router(
+    action_items_router,
+    prefix=settings.api_prefix,
+)
+
+app.include_router(
+    meeting_memory_router,
     prefix=settings.api_prefix,
 )
 

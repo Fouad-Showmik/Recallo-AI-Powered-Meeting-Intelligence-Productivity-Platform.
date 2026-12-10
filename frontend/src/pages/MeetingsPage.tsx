@@ -30,6 +30,8 @@ import type {
     Meeting,
     MeetingStatus,
 } from "../types/api";
+import { listParticipants } from "../api/participants";
+import type { ParticipantDirectoryItem } from "../api/participants";
 
 function getDefaultMeetingTimes() {
     const start = new Date();
@@ -52,7 +54,9 @@ function getDefaultMeetingTimes() {
 }
 
 function getToday(): string {
-    return new Date().toISOString().slice(0, 10);
+    const today = new Date();
+    const pad = (value: number) => String(value).padStart(2, "0");
+    return `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
 }
 
 function toDateTimeLocal(value: Date): string {
@@ -99,14 +103,53 @@ function getStatusStyle(status: MeetingStatus): string {
     }
 }
 
-function parseAttendeeEmails(value: string) {
-    const emails = value
-        .split(/[,;\n]+/)
+function getRsvpLabel(status: Meeting["attendees"][number]["rsvp_status"]): string {
+    switch (status) {
+        case "needsAction":
+            return "No RSVP response";
+        case "accepted":
+            return "Accepted";
+        case "declined":
+            return "Declined";
+        case "tentative":
+            return "Tentative";
+        default:
+            return status;
+    }
+}
+
+function getRsvpStyle(status: Meeting["attendees"][number]["rsvp_status"]): string {
+    switch (status) {
+        case "accepted":
+            return "border-emerald-200 bg-emerald-50 text-emerald-700";
+        case "declined":
+            return "border-red-200 bg-red-50 text-red-700";
+        case "tentative":
+            return "border-amber-200 bg-amber-50 text-amber-700";
+        case "needsAction":
+            return "border-slate-300 bg-slate-50 text-slate-600";
+        default:
+            return "border-slate-200 bg-slate-50 text-slate-600";
+    }
+}
+
+function parseAttendeeEmails(
+    value: string,
+    participants: ParticipantDirectoryItem[],
+    selectedEmails: string[] = [],
+) {
+    const emails = [
+        ...value.split(/[,;\n]+/),
+        ...selectedEmails,
+    ]
         .map((email) => email.trim().toLowerCase())
         .filter(Boolean);
 
     return [...new Set(emails)].map((email) => ({
         email,
+        display_name: participants.find(
+            (participant) => participant.email.toLowerCase() === email,
+        )?.display_name,
     }));
 }
 
@@ -141,6 +184,9 @@ export default function MeetingsPage() {
     const [endAt, setEndAt] = useState("");
 
     const [attendeeEmails, setAttendeeEmails] = useState("");
+    const [savedParticipants, setSavedParticipants] = useState<ParticipantDirectoryItem[]>([]);
+    const [selectedParticipantEmails, setSelectedParticipantEmails] = useState<string[]>([]);
+    const [participantDropdownOpen, setParticipantDropdownOpen] = useState(false);
 
     const [slotDate, setSlotDate] = useState(getToday());
     const [slotDuration, setSlotDuration] = useState(30);
@@ -196,6 +242,22 @@ export default function MeetingsPage() {
                 if (active) {
                     setLoading(false);
                 }
+            });
+
+        return () => {
+            active = false;
+        };
+    }, []);
+
+    useEffect(() => {
+        let active = true;
+        listParticipants()
+            .then((response) => {
+                if (active) setSavedParticipants(response.items);
+            })
+            .catch(() => {
+                // Meeting creation remains available when the directory is empty
+                // or temporarily unavailable.
             });
 
         return () => {
@@ -328,7 +390,11 @@ export default function MeetingsPage() {
                 start_at: start.toISOString(),
                 end_at: end.toISOString(),
                 timezone,
-                attendees: parseAttendeeEmails(attendeeEmails),
+                attendees: parseAttendeeEmails(
+                    attendeeEmails,
+                    savedParticipants,
+                    selectedParticipantEmails,
+                ),
                 user_approved: true,
             });
 
@@ -339,6 +405,8 @@ export default function MeetingsPage() {
             setTitle("");
             setDescription("");
             setAttendeeEmails("");
+            setSelectedParticipantEmails([]);
+            setParticipantDropdownOpen(false);
             setShowCreateForm(false);
             setSlots([]);
 
@@ -743,6 +811,59 @@ export default function MeetingsPage() {
                             <p className="mt-1 text-xs text-slate-400">
                                 Separate multiple email addresses with commas.
                             </p>
+
+                            {savedParticipants.length > 0 && (
+                                <div className="relative mt-3 max-w-md">
+                                    <label className="mb-2 block text-xs font-semibold text-slate-600">
+                                        Add saved participants
+                                    </label>
+                                    <button
+                                        type="button"
+                                        aria-expanded={participantDropdownOpen}
+                                        onClick={() => setParticipantDropdownOpen((open) => !open)}
+                                        className="flex w-full items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-left text-sm hover:bg-slate-50"
+                                    >
+                                        <span>
+                                            {selectedParticipantEmails.length > 0
+                                                ? `${selectedParticipantEmails.length} participant${selectedParticipantEmails.length === 1 ? "" : "s"} selected`
+                                                : "Choose from your directory..."}
+                                        </span>
+                                        <span className="text-slate-400">{participantDropdownOpen ? "−" : "+"}</span>
+                                    </button>
+                                    {participantDropdownOpen && (
+                                        <div className="absolute z-20 mt-2 max-h-56 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-2 shadow-lg">
+                                            {savedParticipants.map((participant) => (
+                                                <label
+                                                    key={participant.id}
+                                                    className="flex cursor-pointer items-start gap-3 rounded-lg px-2 py-2 hover:bg-slate-50"
+                                                >
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={selectedParticipantEmails.includes(participant.email)}
+                                                        onChange={(event) => {
+                                                            setSelectedParticipantEmails((current) =>
+                                                                event.target.checked
+                                                                    ? [...current, participant.email]
+                                                                    : current.filter((email) => email !== participant.email),
+                                                            );
+                                                        }}
+                                                        className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                                                    />
+                                                    <span className="min-w-0">
+                                                        <span className="block text-sm font-medium text-slate-800">{participant.display_name}</span>
+                                                        <span className="block truncate text-xs text-slate-500">{participant.email}</span>
+                                                    </span>
+                                                </label>
+                                            ))}
+                                        </div>
+                                    )}
+                                    {selectedParticipantEmails.length > 0 && (
+                                        <p className="mt-2 text-xs text-slate-500">
+                                            Selected participants will be included when you create the meeting.
+                                        </p>
+                                    )}
+                                </div>
+                            )}
                         </div>
 
 
@@ -915,11 +1036,12 @@ export default function MeetingsPage() {
 
                                                     <span
                                                         key={attendee.email}
-                                                        className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs text-slate-600"
+                                                        className="inline-flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
                                                     >
-                                                        {attendee.email}
-                                                        {" · "}
-                                                        {attendee.rsvp_status}
+                                                        <span>{attendee.display_name || attendee.email}</span>
+                                                        <span className={`rounded-full border px-2 py-0.5 font-medium ${getRsvpStyle(attendee.rsvp_status)}`}>
+                                                            {getRsvpLabel(attendee.rsvp_status)}
+                                                        </span>
                                                     </span>
 
                                                 ))}
@@ -933,7 +1055,7 @@ export default function MeetingsPage() {
 
                                     <div className="flex flex-wrap items-center gap-2">
 
-                                        {meeting.google_meet_url && (
+                                        {meeting.google_meet_url && meeting.status === "scheduled" && (
                                             <a
                                                 href={meeting.google_meet_url}
                                                 target="_blank"

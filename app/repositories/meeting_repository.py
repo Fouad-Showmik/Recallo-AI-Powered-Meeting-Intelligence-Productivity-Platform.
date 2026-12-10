@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.models.meeting import Meeting, MeetingAttendee
+from app.database.models.participant import Participant
 
 
 async def create_meeting_record(
@@ -37,12 +38,31 @@ async def create_meeting_record(
     try:
         await db.flush()
 
+        attendee_emails = {
+            attendee["email"].strip().lower()
+            for attendee in attendees
+            if attendee.get("email")
+        }
+        participant_result = await db.scalars(
+            select(Participant).where(
+                Participant.owner_id == owner_id,
+                Participant.normalized_email.in_(attendee_emails),
+            )
+        ) if attendee_emails else []
+        participants_by_email = {
+            participant.normalized_email: participant
+            for participant in participant_result
+        }
+
         for attendee in attendees:
+            normalized_email = attendee["email"].strip().lower()
+            participant = participants_by_email.get(normalized_email)
             db.add(
                 MeetingAttendee(
                     meeting_id=meeting.id,
+                    participant_id=participant.id if participant else None,
                     display_name=attendee.get("display_name"),
-                    email=attendee["email"].strip().lower(),
+                    email=normalized_email,
                     rsvp_status="needsAction",
                 )
             )

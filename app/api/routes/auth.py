@@ -1,7 +1,7 @@
 import logging
 import secrets
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
@@ -14,7 +14,7 @@ from app.core.config import settings
 from app.core.security import encrypt_secret, decrypt_secret
 from app.database.models.user import User
 from app.database.session import get_db
-from app.schemas.auth import AuthUserResponse
+from app.schemas.auth import AuthUserResponse, AuthUserUpdateRequest
 from app.services.auth_service import authenticate_google_user
 from app.api.dependencies import get_current_user
 
@@ -185,6 +185,39 @@ async def get_me(
         timezone=current_user.timezone,
         calendar_connected=bool(current_user.google_refresh_token_encrypted),
     )
+
+
+
+@router.patch(
+    "/me",
+    response_model=AuthUserResponse,
+)
+async def update_me(
+    payload: AuthUserUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    values = payload.model_dump(exclude_unset=True)
+    if not values:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Provide at least one field to update.",
+        )
+
+    for field, value in values.items():
+        setattr(current_user, field, value)
+
+    await db.commit()
+    await db.refresh(current_user)
+
+    return AuthUserResponse(
+        id=current_user.id,
+        email=current_user.email,
+        display_name=current_user.display_name,
+        timezone=current_user.timezone,
+        calendar_connected=bool(current_user.google_refresh_token_encrypted),
+    )
+
 
 #End the Recallo user session.
 @router.post("/logout")

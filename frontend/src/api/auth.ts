@@ -10,3 +10,17 @@ export function logoutUser(): Promise<{ message: string }> {
         method: "POST",
     });
 }
+
+export interface UpdateCurrentUserPayload {
+    display_name?: string | null;
+    timezone?: string;
+}
+
+export function updateCurrentUser(
+    payload: UpdateCurrentUserPayload,
+): Promise<AuthUser> {
+    return apiRequest<AuthUser>("/auth/me", {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+    });
+}

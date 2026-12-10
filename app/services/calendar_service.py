@@ -89,6 +89,28 @@ class CalendarService:
         search_start = start_at.astimezone(UTC)
         search_end = end_at.astimezone(UTC)
 
+        # Never suggest times that have already passed. If the requested
+        # range includes the present, start at the next slot boundary in
+        # the user's timezone (for example, 17:07 becomes 17:15).
+        local_now = datetime.now(user_timezone)
+        rounded_now = local_now.replace(second=0, microsecond=0)
+        rounded_minute = (
+            (rounded_now.minute + slot_interval_minutes - 1)
+            // slot_interval_minutes
+        ) * slot_interval_minutes
+
+        if rounded_minute >= 60:
+            next_slot_local = rounded_now.replace(minute=0) + timedelta(hours=1)
+        else:
+            next_slot_local = rounded_now.replace(minute=rounded_minute)
+
+        if next_slot_local < local_now:
+            next_slot_local += timedelta(minutes=slot_interval_minutes)
+
+        next_slot_utc = next_slot_local.astimezone(UTC)
+        if search_start < next_slot_utc:
+            search_start = next_slot_utc
+
         duration = timedelta(minutes=meeting_duration_minutes)
 
         interval = timedelta(minutes=slot_interval_minutes)

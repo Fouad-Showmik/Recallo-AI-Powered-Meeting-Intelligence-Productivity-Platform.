@@ -1,8 +1,9 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.google.calendar_client import GoogleCalendarClient
@@ -16,6 +17,28 @@ class MeetingService:
 
     def __init__(self):
         self.calendar_client = GoogleCalendarClient()
+
+    @staticmethod
+    async def _complete_elapsed_meetings(
+        db: AsyncSession,
+        owner_id: UUID,
+    ) -> None:
+        """Mark scheduled meetings as completed after their end time."""
+
+        result = await db.execute(
+            update(Meeting)
+            .where(
+                Meeting.owner_id == owner_id,
+                Meeting.status == "scheduled",
+                Meeting.end_at <= datetime.now(timezone.utc),
+            )
+            .values(status="completed")
+        )
+
+        if result.rowcount:
+            await db.commit()
+        else:
+            await db.rollback()
 
     @staticmethod
     def _serialize(
@@ -64,6 +87,8 @@ class MeetingService:
         if start_at and end_at and end_at <= start_at:
             raise ValueError("end_at must be after start_at.")
 
+        await self._complete_elapsed_meetings(db, owner_id)
+
         meetings, total, attendees = await meeting_repository.list_owned_meetings(
             db=db,
             owner_id=owner_id,
@@ -93,6 +118,8 @@ class MeetingService:
         owner_id: UUID,
         meeting_id: UUID,
     ):
+
+        await self._complete_elapsed_meetings(db, owner_id)
 
         meeting = await meeting_repository.get_owned_meeting(
             db,

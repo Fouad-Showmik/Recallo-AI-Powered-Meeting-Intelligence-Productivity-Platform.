@@ -7,6 +7,7 @@ from pydantic import (
     ConfigDict,
     EmailStr,
     Field,
+    field_validator,
     model_validator,
 )
 
@@ -77,3 +78,26 @@ class ParticipantResolutionResponse(BaseModel):
     )
 
     message: str | None = None
+
+class ParticipantDirectoryItem(ParticipantResponse):
+    created_at: datetime
+    meeting_count: int = 0
+
+
+class ParticipantDirectoryResponse(BaseModel):
+    items: list[ParticipantDirectoryItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class ParticipantUpdateRequest(BaseModel):
+    display_name: str = Field(min_length=1, max_length=150)
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_display_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Participant name cannot be empty.")
+        return value

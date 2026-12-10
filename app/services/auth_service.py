@@ -43,7 +43,10 @@ async def authenticate_google_user(
 
         user.email = email
 
-        if display_name:
+        # Keep a name explicitly customized in ReCallo when the user
+        # authorizes Google Calendar again. Use Google's name only when
+        # the ReCallo profile does not already have one.
+        if display_name and not user.display_name:
             user.display_name = display_name
 
     else:

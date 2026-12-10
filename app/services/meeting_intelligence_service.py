@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from datetime import datetime
 from typing import Any
 
@@ -71,8 +72,12 @@ IMPORTANT ACTION ITEM RULES:
 - Distinguish proposed work from agreed or intended follow-up work.
 
 ASSIGNEES:
-- Assign a person only when responsibility is identifiable
-  from the transcript or supplied participant information.
+- The supplied participants list is the authoritative roster
+  of people who may be assigned an action item.
+- Never invent a participant name (for example, do not guess
+  a name that is not in the supplied roster).
+- Assign a named person only when responsibility is identifiable
+  from the transcript and that exact person appears in the roster.
 - When a transcript uses speaker labels such as "Speaker 1"
   or "Speaker 2", preserve those labels as assignee_name
   when that speaker explicitly commits to a task using
@@ -163,6 +168,51 @@ async def extract_meeting_intelligence(
         )
 
         result = MeetingIntelligenceExtraction.model_validate(extracted_data)
+
+        # Keep assignees grounded in the actual meeting roster.
+        # Preserve anonymous speaker labels only when they appear
+        # in the transcript; otherwise leave ownership unassigned.
+        participant_list = participants or []
+        participants_by_name = {
+            str(person.get("display_name") or "").strip().casefold(): person
+            for person in participant_list
+            if str(person.get("display_name") or "").strip()
+        }
+        participants_by_email = {
+            str(person.get("email") or "").strip().casefold(): person
+            for person in participant_list
+            if str(person.get("email") or "").strip()
+        }
+
+        for action in result.action_items:
+            candidate_name = (action.assignee_name or "").strip()
+            candidate_email = (action.assignee_email or "").strip().casefold()
+
+            matched_person = (
+                participants_by_email.get(candidate_email)
+                if candidate_email
+                else None
+            )
+            if matched_person is None and candidate_name:
+                matched_person = participants_by_name.get(candidate_name.casefold())
+
+            if matched_person is not None:
+                action.assignee_name = (
+                    str(matched_person.get("display_name") or "").strip() or None
+                )
+                action.assignee_email = (
+                    str(matched_person.get("email") or "").strip().lower() or None
+                )
+            elif (
+                candidate_name
+                and re.fullmatch(r"speaker\s+\d+", candidate_name, re.IGNORECASE)
+                and re.search(re.escape(candidate_name), normalized_transcript, re.IGNORECASE)
+            ):
+                action.assignee_name = candidate_name
+                action.assignee_email = None
+            else:
+                action.assignee_name = None
+                action.assignee_email = None
 
         return result
 

@@ -3,12 +3,14 @@ from datetime import datetime
 from uuid import UUID
 
 from langgraph.runtime import Runtime
+from sqlalchemy import select
 
 from app.agents.post_meeting.state import (
     PostMeetingRuntimeContext,
     PostMeetingState,
 )
-from app.database.models.meeting import Meeting
+from app.database.models.meeting import Meeting, MeetingAttendee
+from app.database.models.user import User
 from app.repositories.transcript_repository import (
     claim_transcript_for_processing,
     get_transcript_by_id,
@@ -188,11 +190,38 @@ async def extract_intelligence_node(
             else None
         )
 
+        db = runtime.context.db
+        meeting_id = UUID(state["meeting_id"])
+        meeting = await db.get(Meeting, meeting_id)
+
+        participants: list[dict[str, str | None]] = []
+
+        if meeting is not None:
+            organizer = await db.get(User, meeting.owner_id)
+            if organizer is not None:
+                participants.append({
+                    "display_name": organizer.display_name,
+                    "email": organizer.email,
+                })
+
+            attendee_result = await db.scalars(
+                select(MeetingAttendee).where(
+                    MeetingAttendee.meeting_id == meeting_id
+                )
+            )
+
+            for attendee in attendee_result.all():
+                participants.append({
+                    "display_name": attendee.display_name,
+                    "email": attendee.email,
+                })
+
         intelligence = await extract_meeting_intelligence(
             transcript_text=state["transcript_text"],
             meeting_title=state["meeting_title"],
             meeting_started_at=started_at,
             timezone=state.get("timezone", "Asia/Dhaka"),
+            participants=participants,
         )
 
         return {
