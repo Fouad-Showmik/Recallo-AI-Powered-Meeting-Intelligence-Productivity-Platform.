@@ -16,6 +16,7 @@ import DashboardPage from "./pages/DashboardPage";
 import PlaceholderPage from "./pages/PlaceholderPage";
 import MeetingsPage from "./pages/MeetingsPage";
 import AssistantPage from "./pages/AssistantPage";
+import TranscriptsPage from "./pages/TranscriptsPage";
 
 function FullScreenLoader() {
   return (
@@ -71,6 +72,10 @@ function ApplicationRoutes() {
           <Route
             path="meetings"
             element={<MeetingsPage />}
+          />
+          <Route
+            path="transcripts"
+            element={<TranscriptsPage />}
           />
 
           <Route

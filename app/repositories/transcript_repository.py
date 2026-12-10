@@ -450,3 +450,110 @@ async def save_meeting_intelligence(
     except Exception:
         await db.rollback()
         raise
+
+async def list_owned_transcripts(
+    db: AsyncSession,
+    owner_id: UUID,
+    processing_status: str | None = None,
+    limit: int = 25,
+    offset: int = 0,
+):
+    """List the authenticated user's transcripts with their summaries."""
+
+    filters = [Transcript.owner_id == owner_id]
+
+    if processing_status:
+        filters.append(
+            Transcript.processing_status == processing_status
+        )
+
+    total = int(
+        await db.scalar(
+            select(func.count(Transcript.id)).where(*filters)
+        ) or 0
+    )
+
+    result = await db.execute(
+        select(
+            Transcript,
+            MeetingSummary.summary_text,
+        )
+        .outerjoin(
+            MeetingSummary,
+            MeetingSummary.meeting_id == Transcript.meeting_id,
+        )
+        .where(*filters)
+        .order_by(Transcript.received_at.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+
+    return result.all(), total
+
+
+async def get_owned_transcript_detail(
+    db: AsyncSession,
+    owner_id: UUID,
+    transcript_id: UUID,
+):
+    """Retrieve transcript details and associated intelligence."""
+
+    result = await db.execute(
+        select(
+            Transcript,
+            MeetingSummary.summary_text,
+        )
+        .outerjoin(
+            MeetingSummary,
+            MeetingSummary.meeting_id == Transcript.meeting_id,
+        )
+        .where(
+            Transcript.id == transcript_id,
+            Transcript.owner_id == owner_id,
+        )
+    )
+
+    row = result.first()
+
+    if row is None:
+        return None
+
+    transcript, summary_text = row
+
+    decisions = []
+    action_items = []
+
+    if transcript.meeting_id is not None:
+
+        decisions = list(
+            (
+                await db.scalars(
+                    select(MeetingDecision)
+                    .where(
+                        MeetingDecision.meeting_id
+                        == transcript.meeting_id
+                    )
+                    .order_by(MeetingDecision.created_at.asc())
+                )
+            ).all()
+        )
+
+        action_items = list(
+            (
+                await db.scalars(
+                    select(ActionItem)
+                    .where(
+                        ActionItem.meeting_id
+                        == transcript.meeting_id
+                    )
+                    .order_by(ActionItem.created_at.asc())
+                )
+            ).all()
+        )
+
+    return {
+        "transcript": transcript,
+        "summary_text": summary_text,
+        "decisions": decisions,
+        "action_items": action_items,
+    }

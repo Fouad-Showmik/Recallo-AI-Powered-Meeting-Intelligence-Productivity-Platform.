@@ -62,10 +62,7 @@ async def google_login(request: Request):
         )
 
 #Handle Google's OAuth callback.
-@router.get(
-    "/google/callback",
-    response_model=AuthUserResponse,
-)
+@router.get("/google/callback")
 async def google_callback(
     request: Request,
     db: AsyncSession = Depends(get_db),
@@ -167,12 +164,9 @@ async def google_callback(
     request.session.clear()
     request.session["user_id"] = str(user.id)
 
-    return AuthUserResponse(
-        id=user.id,
-        email=user.email,
-        display_name=user.display_name,
-        timezone=user.timezone,
-        calendar_connected=bool(user.google_refresh_token_encrypted),
+    return RedirectResponse(
+        url=f"{settings.frontend_origin}/?auth=success",
+        status_code=303,
     )
 
 #Retrieve the currently authenticated Recallo user.

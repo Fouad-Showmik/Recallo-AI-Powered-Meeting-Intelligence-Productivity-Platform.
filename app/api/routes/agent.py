@@ -266,3 +266,47 @@ async def handle_agent_approval(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to process the approval request.",
         )
+
+@router.get(
+    "/{thread_id}",
+    response_model=AgentWorkflowResponse,
+)
+async def get_agent_thread(
+    thread_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Restore the latest state of an authenticated conversation."""
+
+    config = build_thread_config(
+        user_id=current_user.id,
+        thread_id=thread_id,
+    )
+
+    try:
+        async with recallo_graph_context() as graph:
+            snapshot = await graph.aget_state(config)
+
+            if not snapshot.values:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Conversation not found.",
+                )
+
+            return build_workflow_response(
+                thread_id=thread_id,
+                state=snapshot.values,
+            )
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception(
+            "Unable to restore agent thread for user %s",
+            current_user.id,
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to restore this conversation.",
+        )

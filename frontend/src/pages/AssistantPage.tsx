@@ -8,6 +8,7 @@ import {
     CheckCircle2,
     Clock3,
     LoaderCircle,
+    Plus,
     Send,
     Sparkles,
     Users,
@@ -106,17 +107,12 @@ export default function AssistantPage() {
 
                 setMessages([
                     {
-                        id: "welcome",
-                        role: "assistant",
-                        content:
-                            "Your previous Recallo conversation has been restored. You can continue where you left off.",
-                    },
-                    {
                         id: messageId,
                         role: "assistant",
-                        content:
-                            response.response_text ||
-                            "Your workflow has been restored.",
+                        content: response.available_slots.length > 0
+                            ? "I found some available times. Which one would you prefer?"
+                            : response.response_text ||
+                            "Your previous workflow has been restored.",
                         workflow: response,
                     },
                 ]);
@@ -281,6 +277,47 @@ export default function AssistantPage() {
         );
     }
 
+    function handleNewChat() {
+        if (sending || approvalBusy || restoring) {
+            return;
+        }
+
+        if (pendingApproval) {
+            const confirmed = window.confirm(
+                "You have a pending approval. Starting a new chat " +
+                "will leave that conversation without approving it. Continue?"
+            );
+
+            if (!confirmed) {
+                return;
+            }
+        }
+
+        // Remove the previous conversation reference.
+        window.sessionStorage.removeItem(
+            "recallo_agent_thread_id"
+        );
+
+        // Reset conversation state.
+        setThreadId(null);
+        setPendingApproval(null);
+        setInput("");
+        setError(null);
+
+        // Start a fresh conversation.
+        setMessages([
+            {
+                id: "welcome",
+                role: "assistant",
+                content:
+                    "Hi! I'm Recallo. I can schedule meetings, " +
+                    "check your availability, and answer questions " +
+                    "about your previous meetings. What would you " +
+                    "like to do?",
+            },
+        ]);
+    }
+
 
     function handleSubmit(
         event: FormEvent<HTMLFormElement>,
@@ -331,10 +368,24 @@ export default function AssistantPage() {
                         </p>
                     </div>
 
-                    <Sparkles
-                        size={16}
-                        className="ml-auto text-indigo-500"
-                    />
+                    <div className="ml-auto flex items-center gap-3">
+
+                        <button
+                            type="button"
+                            onClick={handleNewChat}
+                            disabled={sending || approvalBusy || restoring}
+                            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                            <Plus size={17} />
+                            New Chat
+                        </button>
+
+                        <Sparkles
+                            size={16}
+                            className="text-indigo-500"
+                        />
+
+                    </div>
                 </div>
 
 
@@ -345,23 +396,29 @@ export default function AssistantPage() {
                     {messages.map((message) => (
                         <div key={message.id} className="space-y-3">
 
-                            <div
-                                className={`flex ${message.role === "user"
-                                        ? "justify-end"
-                                        : "justify-start"
-                                    }`}
-                            >
-                                <div
-                                    className={`max-w-[90%] rounded-2xl px-4 py-3 sm:max-w-[80%] ${message.role === "user"
-                                            ? "rounded-br-md bg-indigo-600 text-white"
-                                            : "rounded-bl-md border border-slate-200 bg-white text-slate-800"
-                                        }`}
-                                >
-                                    <p className="whitespace-pre-wrap text-sm leading-6">
-                                        {message.content}
-                                    </p>
-                                </div>
-                            </div>
+                            {!(
+                                message.workflow?.workflow_status === "completed" &&
+                                message.workflow.intent === "schedule_meeting" &&
+                                message.workflow.created_meeting
+                            ) && (
+                                    <div
+                                        className={`flex ${message.role === "user"
+                                            ? "justify-end"
+                                            : "justify-start"
+                                            }`}
+                                    >
+                                        <div
+                                            className={`max-w-[90%] rounded-2xl px-4 py-3 sm:max-w-[80%] ${message.role === "user"
+                                                ? "rounded-br-md bg-indigo-600 text-white"
+                                                : "rounded-bl-md border border-slate-200 bg-white text-slate-800"
+                                                }`}
+                                        >
+                                            <p className="whitespace-pre-wrap text-sm leading-6">
+                                                {message.content}
+                                            </p>
+                                        </div>
+                                    </div>
+                                )}
 
 
                             {/* Suggested meeting slots */}
@@ -381,7 +438,7 @@ export default function AssistantPage() {
                                         </div>
 
                                         <div className="grid gap-2 sm:grid-cols-2">
-                                            {message.workflow.available_slots.slice(0,5).map(
+                                            {message.workflow.available_slots.slice(0, 5).map(
                                                 (slot) => (
                                                     <button
                                                         key={`${slot.start_at}-${slot.end_at}`}
@@ -405,13 +462,13 @@ export default function AssistantPage() {
                                                     </button>
                                                 ),
                                             )}
-                                        {message.workflow.available_slots.length > 5 && (
-                                            <p className="mt-3 text-xs text-slate-500">
-                                                Showing 5 of{" "}
-                                                {message.workflow.available_slots.length} available slots.
-                                                Choose from the suggested times above.
-                                            </p>
-                                        )}
+                                            {message.workflow.available_slots.length > 5 && (
+                                                <p className="mt-3 text-xs text-slate-500">
+                                                    Showing 5 of{" "}
+                                                    {message.workflow.available_slots.length} available slots.
+                                                    Choose from the suggested times above.
+                                                </p>
+                                            )}
                                         </div>
                                     </div>
                                 )}
@@ -492,47 +549,50 @@ export default function AssistantPage() {
 
                             {/* Successful meeting creation */}
 
-                            {message.workflow?.created_meeting && (
+                            {message.workflow?.workflow_status === "completed" &&
+                                message.workflow.intent === "schedule_meeting" &&
+                                message.workflow.created_meeting && (
 
-                                <div className="ml-0 max-w-[90%] rounded-xl border border-emerald-200 bg-emerald-50 p-4 sm:ml-12 sm:max-w-[80%]">
+                                    <div className="ml-0 max-w-[90%] rounded-xl border border-emerald-200 bg-emerald-50 p-4 sm:ml-12 sm:max-w-[80%]">
 
-                                    <div className="flex items-center gap-2 font-semibold text-emerald-900">
-                                        <CheckCircle2 size={18} />
-                                        Meeting created
+                                        <div className="flex items-center gap-2 font-semibold text-emerald-900">
+                                            <CheckCircle2 size={18} />
+                                            Meeting created successfully
+                                        </div>
+
+                                        <p className="mt-2 text-sm font-medium text-emerald-900">
+                                            {message.workflow.created_meeting.title ||
+                                                "Your meeting has been scheduled."}
+                                        </p>
+
+                                        <div className="mt-4 flex flex-wrap gap-4 text-sm font-semibold">
+
+                                            {message.workflow.created_meeting.google_meet_url && (
+                                                <a
+                                                    href={message.workflow.created_meeting.google_meet_url}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    className="inline-flex items-center gap-1.5 text-indigo-700 underline hover:text-indigo-900"
+                                                >
+                                                    Join Google Meet
+                                                </a>
+                                            )}
+
+                                            {message.workflow.created_meeting.html_link && (
+                                                <a
+                                                    href={message.workflow.created_meeting.html_link}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    className="inline-flex items-center gap-1.5 text-indigo-700 underline hover:text-indigo-900"
+                                                >
+                                                    Open Calendar event
+                                                </a>
+                                            )}
+
+                                        </div>
+
                                     </div>
-
-                                    <p className="mt-1 text-sm text-emerald-900">
-                                        {message.workflow.created_meeting.title ||
-                                            "Your meeting was created."}
-                                    </p>
-
-                                    <div className="mt-3 flex flex-wrap gap-3 text-sm font-semibold">
-
-                                        {message.workflow.created_meeting.google_meet_url && (
-                                            <a
-                                                href={message.workflow.created_meeting.google_meet_url}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                className="text-indigo-700 underline"
-                                            >
-                                                Join Google Meet
-                                            </a>
-                                        )}
-
-                                        {message.workflow.created_meeting.html_link && (
-                                            <a
-                                                href={message.workflow.created_meeting.html_link}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                className="text-indigo-700 underline"
-                                            >
-                                                Open Calendar event
-                                            </a>
-                                        )}
-
-                                    </div>
-                                </div>
-                            )}
+                                )}
 
                         </div>
                     ))}

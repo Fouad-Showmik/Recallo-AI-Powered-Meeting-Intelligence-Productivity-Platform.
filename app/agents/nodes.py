@@ -1,6 +1,6 @@
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -108,6 +108,28 @@ def parse_datetime(value: str) -> datetime:
         raise ValueError(
             "Datetime must include a timezone offset."
         )
+
+    return result
+
+def safe_parse_datetime(value: Any) -> datetime | None:
+    """Safely parse optional ISO datetime values."""
+
+    if isinstance(value, datetime):
+        result = value
+
+    elif isinstance(value, str) and value.strip():
+        try:
+            result = datetime.fromisoformat(
+                value.replace("Z", "+00:00")
+            )
+        except ValueError:
+            return None
+
+    else:
+        return None
+
+    if result.tzinfo is None or result.utcoffset() is None:
+        return None
 
     return result
 
@@ -290,8 +312,37 @@ Rules:
         import json
 
         extracted = json.loads(response.output_text)
+
         # Always use the authenticated user's configured timezone.
         extracted["timezone"] = timezone
+
+        # Respect an explicitly requested meeting time.
+        preferred_start = extracted.get("preferred_start_at")
+
+        if preferred_start:
+            preferred_dt = parse_datetime(preferred_start)
+
+            duration_minutes = int(
+                extracted.get("duration_minutes") or 30
+            )
+
+            # Search two hours before and two hours after
+            # the requested time.
+            search_start = preferred_dt - timedelta(hours=2)
+
+            search_end = (
+                preferred_dt
+                + timedelta(hours=2)
+                + timedelta(minutes=duration_minutes)
+            )
+
+            extracted["availability_start_at"] = (
+                search_start.isoformat()
+            )
+
+            extracted["availability_end_at"] = (
+                search_end.isoformat()
+            )
 
     finally:
         await client.close()
@@ -337,14 +388,42 @@ Rules:
 
     if intent in ("schedule_meeting", "check_availability"):
 
-        if (
-            not meeting_request.get("availability_start_at")
-            or not meeting_request.get("availability_end_at")
-        ):
+        search_start = safe_parse_datetime(
+            meeting_request.get("availability_start_at")
+        )
+
+        search_end = safe_parse_datetime(
+            meeting_request.get("availability_end_at")
+        )
+
+        if search_start is None or search_end is None:
             return assistant_update(
-                "Which date or date range should I check?",
+                "Which date or date range should I check "
+                "for your meeting?",
                 "awaiting_user_input",
                 meeting_request=meeting_request,
+                available_slots=[],
+                selected_slot=None,
+            )
+
+        if search_end <= search_start:
+            return assistant_update(
+                "The requested date range is invalid. "
+                "Please provide a valid start and end date.",
+                "awaiting_user_input",
+                meeting_request=meeting_request,
+                available_slots=[],
+                selected_slot=None,
+            )
+
+        if search_end - search_start > timedelta(days=7):
+            return assistant_update(
+                "Please provide a date range of seven days "
+                "or less so I can find suitable meeting times.",
+                "awaiting_user_input",
+                meeting_request=meeting_request,
+                available_slots=[],
+                selected_slot=None,
             )
 
     if intent == "resolve_participant":
@@ -697,10 +776,11 @@ async def check_availability_node(
     runtime: Runtime[RecalloRuntimeContext],
 ) -> dict[str, Any]:
     """
-    Retrieve calendar availability through the MCP server.
+    Retrieve organizer calendar availability.
 
-    For scheduling, compare the preferred time with
-    the actual available slots.
+    Prioritize an explicitly requested meeting time.
+    Return a maximum of five alternative suggestions.
+    Require approval before creating meetings.
     """
 
     request = state.get("meeting_request", {})
@@ -712,7 +792,18 @@ async def check_availability_node(
         return assistant_update(
             "Please provide a date or date range to check.",
             "awaiting_user_input",
+            available_slots=[],
+            selected_slot=None,
         )
+
+    # Extract the preferred time BEFORE processing slots.
+    preferred_start = request.get("preferred_start_at")
+
+    preferred_dt = (
+        safe_parse_datetime(preferred_start)
+        if preferred_start
+        else None
+    )
 
     tools = RecalloMCPTools(
         user_id=runtime.context.user_id,
@@ -732,15 +823,15 @@ async def check_availability_node(
         ),
     )
 
-    slots = result.get("slots", [])
+    all_slots = result.get("slots", [])
 
-    if not slots:
-
+    if not all_slots:
         return assistant_update(
             "I couldn't find any available meeting slots "
             "during the requested period.",
             "completed",
             available_slots=[],
+            selected_slot=None,
         )
 
     intent = state.get("intent")
@@ -751,76 +842,105 @@ async def check_availability_node(
 
     if intent == "check_availability":
 
+        suggested_slots = all_slots[:5]
+
         return assistant_update(
             "Here are your available meeting times:\n\n"
-            + format_slots(slots),
+            + format_slots(suggested_slots),
             "completed",
-            available_slots=slots,
+            available_slots=suggested_slots,
+            selected_slot=None,
         )
 
     # --------------------------------------------------------
-    # Scheduling request
+    # Meeting scheduling
     # --------------------------------------------------------
-
-    preferred_start = request.get("preferred_start_at")
 
     selected_slot = None
 
-    if preferred_start:
+    # First, look through ALL available slots for the exact
+    # requested start time. Do not limit the list beforehand.
+    if preferred_dt is not None:
 
-        preferred_dt = parse_datetime(preferred_start)
+        for slot in all_slots:
 
-        for slot in slots:
-
-            slot_start = parse_datetime(
-                slot["start_at"]
+            slot_start = safe_parse_datetime(
+                slot.get("start_at")
             )
 
             if (
-                slot_start.utcoffset()
-                == preferred_dt.utcoffset()
+                slot_start is not None
                 and slot_start == preferred_dt
             ):
                 selected_slot = slot
                 break
 
-    if selected_slot is None:
+    # If the requested time is available, prepare approval.
+    if selected_slot is not None:
 
-        return assistant_update(
-            "I found these available times. "
-            "Which one would you prefer?\n\n"
-            + format_slots(slots),
-            "awaiting_user_input",
-            available_slots=slots,
-            selected_slot=None,
+        attendees = state.get(
+            "resolved_participants",
+            [],
         )
 
-    # A matching slot is selected.
-    # Meeting creation still requires explicit approval.
+        attendee_summary = ", ".join(
+            participant["display_name"]
+            for participant in attendees
+        )
 
-    attendees = state.get("resolved_participants", [])
+        summary = (
+            f"Schedule '{request['title']}' for "
+            f"{selected_slot['start_at']} with "
+            f"{attendee_summary}?"
+        )
 
-    attendee_summary = ", ".join(
-        p["display_name"]
-        for p in attendees
+        return {
+            "available_slots": [],
+            "selected_slot": selected_slot,
+            "approval_request": {
+                "action": "create_meeting_event",
+                "summary": summary,
+            },
+            "approval_decision": "pending",
+            "workflow_status": "awaiting_approval",
+        }
+
+    # --------------------------------------------------------
+    # No exact match: rank alternative slots
+    # --------------------------------------------------------
+
+    if preferred_dt is not None:
+
+        all_slots.sort(
+            key=lambda slot: abs(
+                (
+                    parse_datetime(slot["start_at"])
+                    - preferred_dt
+                ).total_seconds()
+            )
+        )
+
+        response_text = (
+            "Your requested time is unavailable. "
+            "Here are the five closest available alternatives. "
+            "Which one would you prefer?"
+        )
+
+    else:
+
+        response_text = (
+            "I found some available times. "
+            "Which one would you prefer?"
+        )
+
+    suggested_slots = all_slots[:5]
+
+    return assistant_update(
+        response_text,
+        "awaiting_user_input",
+        available_slots=suggested_slots,
+        selected_slot=None,
     )
-
-    summary = (
-        f"Schedule '{request['title']}' for "
-        f"{selected_slot['start_at']} with "
-        f"{attendee_summary}?"
-    )
-
-    return {
-        "available_slots": slots,
-        "selected_slot": selected_slot,
-        "approval_request": {
-            "action": "create_meeting_event",
-            "summary": summary,
-        },
-        "approval_decision": "pending",
-        "workflow_status": "awaiting_approval",
-    }
 
 
 # ============================================================

@@ -2,14 +2,16 @@ import hashlib
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 import secrets
+from zoneinfo import ZoneInfo
 
+from app.core.config import settings
 from urllib.parse import urlsplit
 
 from fastapi import (
     APIRouter,
     Depends,
-    Header,
     HTTPException,
     status,
 )
@@ -29,6 +31,7 @@ from app.database.session import get_db
 from app.schemas.webhooks import (
     TranscriptCompletedWebhook,
     TranscriptIngestionResponse,
+    WebhookConfigurationStatus,
     WebhookSecretResponse,
 )
 
@@ -46,16 +49,36 @@ router = APIRouter(
 
 
 def generate_provider_fingerprint(
-    provider_transcript_id: str,
+    payload: TranscriptCompletedWebhook,
+    started_at: datetime,
+    ended_at: datetime,
 ) -> str:
     """
-    Generate a stable fingerprint for provider-side
-    transcript idempotency.
+    TranscripTonic does not provide a transcript ID.
+    Derive an idempotency fingerprint from normalized content.
     """
 
-    value = f"transcriptonic:{provider_transcript_id}"
+    fingerprint_data = {
+        "meeting_software": payload.meeting_software.strip().casefold(),
+        "meeting_title": normalize_meeting_title(
+            payload.meeting_title
+        ),
+        "started_at": started_at.isoformat(),
+        "ended_at": ended_at.isoformat(),
+        "transcript": payload.to_transcript_text(),
+        "chat_messages": payload.to_chat_message_records(),
+    }
 
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    canonical_data = json.dumps(
+        fingerprint_data,
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+
+    return hashlib.sha256(
+        canonical_data.encode("utf-8")
+    ).hexdigest()
 
 
 def extract_google_meet_code(
@@ -90,6 +113,94 @@ def extract_google_meet_code(
 
     return meet_code
 
+def parse_transcriptonic_timestamp(
+    value: str,
+    user_timezone: str,
+) -> datetime:
+    """
+    Parse TranscripTonic simple and advanced timestamps.
+
+    Naive timestamps from Simple format are interpreted
+    using the authenticated Recallo user's timezone.
+    """
+
+    try:
+        parsed = datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        )
+
+    except ValueError:
+        try:
+            parsed = datetime.strptime(
+                value,
+                "%m/%d/%Y, %I:%M %p",
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid TranscripTonic timestamp.",
+            ) from exc
+
+    if parsed.tzinfo is None:
+        try:
+            parsed = parsed.replace(
+                tzinfo=ZoneInfo(user_timezone)
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid account timezone.",
+            ) from exc
+
+    return parsed.astimezone(timezone.utc)
+
+
+def normalize_meeting_title(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+#============================================================
+def normalize_meeting_match_title(value: str) -> str:
+    normalized = " ".join(value.casefold().split())
+
+    # Remove the prefix added by TranscripTonic.
+    normalized = re.sub(
+        r"^meet\s*[-–—]\s*",
+        "",
+        normalized,
+        count=1,
+    )
+
+    return normalized
+
+
+# def generate_provider_fingerprint(
+#     payload: TranscriptCompletedWebhook,
+#     started_at: datetime,
+#     ended_at: datetime,
+# ) -> str:
+#     """
+#     TranscripTonic does not provide a transcript ID.
+#     Derive an idempotency fingerprint from normalized content.
+#     """
+
+#     fingerprint_data = {
+#         "meeting_software": payload.meeting_software.strip().casefold(),
+#         "meeting_title": normalize_meeting_title(payload.meeting_title),
+#         "started_at": started_at.isoformat(),
+#         "ended_at": ended_at.isoformat(),
+#         "transcript": payload.to_transcript_text(),
+#         "chat_messages": payload.to_chat_message_records(),
+#     }
+
+#     canonical_data = json.dumps(
+#         fingerprint_data,
+#         sort_keys=True,
+#         ensure_ascii=False,
+#     )
+
+#     return hashlib.sha256(
+#         canonical_data.encode("utf-8")
+#     ).hexdigest()
 
 async def authenticate_webhook(
     db: AsyncSession,
@@ -128,13 +239,8 @@ async def find_matching_meeting(
     db: AsyncSession,
     owner_id,
     payload: TranscriptCompletedWebhook,
+    started_at: datetime,
 ) -> Meeting | None:
-    """
-    Associate the incoming transcript with a meeting
-    belonging to the authenticated webhook owner.
-
-    Ambiguous URL matches are deliberately not guessed.
-    """
 
     if payload.google_event_id:
 
@@ -145,38 +251,67 @@ async def find_matching_meeting(
             )
         )
 
-        if meeting is not None:
+        if meeting:
             return meeting
 
-    if not payload.google_meet_url:
-        return None
+    if payload.google_meet_url:
 
-    requested_code = extract_google_meet_code(str(payload.google_meet_url))
+        requested_code = extract_google_meet_code(
+            payload.google_meet_url
+        )
 
-    if not requested_code:
-        return None
+        if requested_code:
 
-    result = await db.scalars(
+            result = await db.scalars(
+                select(Meeting).where(
+                    Meeting.owner_id == owner_id,
+                    Meeting.google_meet_url.is_not(None),
+                )
+            )
+
+            matching = [
+                meeting
+                for meeting in result.all()
+                if extract_google_meet_code(
+                    meeting.google_meet_url
+                ) == requested_code
+            ]
+
+            if len(matching) == 1:
+                return matching[0]
+
+            if len(matching) > 1:
+                return None
+
+    # TranscripTonic's supplied payload has no event ID or Meet URL.
+    # Match by exact normalized title and nearby start time.
+
+    tolerance = timedelta(minutes=15)
+
+    candidates = await db.scalars(
         select(Meeting).where(
             Meeting.owner_id == owner_id,
-            Meeting.google_meet_url.is_not(None),
+            Meeting.start_at >= started_at - tolerance,
+            Meeting.start_at <= started_at + tolerance,
         )
     )
 
-    meetings = result.all()
+    requested_title = normalize_meeting_match_title(
+        payload.meeting_title
+    )
 
-    matching_meetings = [
+    matching = [
         meeting
-        for meeting in meetings
-        if extract_google_meet_code(meeting.google_meet_url) == requested_code
+        for meeting in candidates.all()
+        if normalize_meeting_match_title(meeting.title) == requested_title
     ]
 
-    if len(matching_meetings) == 1:
-        return matching_meetings[0]
+    if len(matching) == 1:
+        return matching[0]
 
-    if len(matching_meetings) > 1:
+    if len(matching) > 1:
         logger.warning(
-            "Ambiguous Google Meet URL match for owner %s",
+            "Ambiguous TranscripTonic meeting match for owner %s",
             owner_id,
         )
 
@@ -208,18 +343,11 @@ def ensure_same_transcript(
     existing: Transcript,
     payload: TranscriptCompletedWebhook,
 ) -> None:
-    """
-    Prevent a provider from reusing the same transcript ID
-    for different transcript content.
-    """
 
-    if existing.raw_transcript != payload.transcript_text:
+    if existing.raw_transcript != payload.to_transcript_text():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "The provider transcript ID was previously "
-                "used for different transcript content."
-            ),
+            detail="Transcript content does not match the existing record.",
         )
 
 
@@ -241,6 +369,25 @@ async def find_existing_transcript(
 # WEBHOOK SECRET MANAGEMENT
 # ============================================================
 
+@router.get(
+    "/transcriptonic/status",
+    response_model=WebhookConfigurationStatus,
+)
+async def get_transcriptonic_status(
+    current_user: User = Depends(get_current_user),
+):
+    return WebhookConfigurationStatus(
+        configured=bool(
+            current_user.transcriptonic_webhook_secret_hash
+        ),
+        endpoint_path=(
+            f"{settings.api_prefix}/webhooks/transcriptonic/"
+            "{webhook_token}"
+        ),
+        authentication=(
+            "Unique URL token. No custom HTTP header required."
+        ),
+    )
 
 @router.post(
     "/transcriptonic/secret",
@@ -252,15 +399,17 @@ async def create_transcriptonic_secret(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Generate or rotate the user's TranscripTonic secret.
+    Generate or rotate the user's TranscripTonic webhook secret.
 
     The plaintext secret is returned only once.
-    Only its SHA-256 hash is stored in PostgreSQL.
+    Only its hash is stored in PostgreSQL.
     """
 
     webhook_secret = secrets.token_urlsafe(32)
 
-    current_user.transcriptonic_webhook_secret_hash = hash_secret(webhook_secret)
+    current_user.transcriptonic_webhook_secret_hash = (
+        hash_secret(webhook_secret)
+    )
 
     await db.commit()
 
@@ -272,11 +421,10 @@ async def create_transcriptonic_secret(
     return WebhookSecretResponse(
         secret=webhook_secret,
         message=(
-            "Store this secret securely in TranscripTonic. "
+            "Store this secret securely. "
             "It will not be displayed again."
         ),
     )
-
 
 # ============================================================
 # TRANSCRIPT INGESTION
@@ -284,41 +432,77 @@ async def create_transcriptonic_secret(
 
 
 @router.post(
-    "/transcriptonic",
+    "/transcriptonic/{webhook_token}",
     response_model=TranscriptIngestionResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def receive_transcriptonic_transcript(
+    webhook_token: str,
     payload: TranscriptCompletedWebhook,
     db: AsyncSession = Depends(get_db),
-    webhook_secret: str | None = Header(
-        default=None,
-        alias="X-TranscripTonic-Secret",
-    ),
 ):
     """
-    Receive a completed transcript from TranscripTonic.
+    Receive Simple or Advanced TranscripTonic payloads.
 
-    Processing includes:
-    - Webhook authentication
-    - Transcript validation
-    - Meeting association
-    - Idempotency verification
-    - PostgreSQL persistence
-
-    AI analysis is intentionally handled separately.
+    The unique URL token authenticates the Recallo account.
     """
 
-    # 1. Authenticate the extension.
+    # 1. Authenticate the webhook owner.
     user = await authenticate_webhook(
         db=db,
-        supplied_secret=webhook_secret,
+        supplied_secret=webhook_token,
     )
 
-    # 2. Generate a stable provider fingerprint.
-    fingerprint = generate_provider_fingerprint(payload.provider_transcript_id)
+    # 2. Normalize timestamps using the account timezone.
+    started_at = parse_transcriptonic_timestamp(
+        payload.meeting_start_timestamp,
+        user.timezone,
+    )
 
-    # 3. Check for an existing transcript.
+    ended_at = parse_transcriptonic_timestamp(
+        payload.meeting_end_timestamp,
+        user.timezone,
+    )
+
+    if ended_at <= started_at:
+        raise HTTPException(
+            status_code=422,
+            detail="Transcript end time must be after start time.",
+        )
+
+    # 3. Normalize transcript and chat data.
+    transcript_text = payload.to_transcript_text()
+
+    if not transcript_text.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="Transcript content cannot be empty.",
+        )
+
+    chat_messages = payload.to_chat_message_records()
+
+    chat_messages_json = (
+        json.dumps(
+            chat_messages,
+            ensure_ascii=False,
+        )
+        if chat_messages
+        else None
+    )
+
+    # 4. Generate an idempotency fingerprint.
+    fingerprint = generate_provider_fingerprint(
+        payload=payload,
+        started_at=started_at,
+        ended_at=ended_at,
+    )
+
+    provider_transcript_id = (
+        payload.provider_transcript_id
+        or f"sha256:{fingerprint}"
+    )
+
+    # 5. Check whether this transcript was already received.
     existing = await find_existing_transcript(
         db=db,
         owner_id=user.id,
@@ -326,54 +510,71 @@ async def receive_transcriptonic_transcript(
     )
 
     if existing:
+        # Retry meeting association for previously unmatched transcripts.
+        if existing.meeting_id is None:
+            meeting = await find_matching_meeting(
+                db=db,
+                owner_id=user.id,
+                payload=payload,
+                started_at=started_at,
+            )
 
-        ensure_same_transcript(
-            existing,
-            payload,
-        )
+            if meeting is not None:
+                existing.meeting_id = meeting.id
+                existing.meeting_title = meeting.title
+                existing.processing_status = "pending"
+
+                try:
+                    await db.commit()
+                    await db.refresh(existing)
+                except IntegrityError:
+                    await db.rollback()
+                    logger.warning(
+                        "Failed to update existing transcript %s "
+                        "with matched meeting %s",
+                        existing.id,
+                        meeting.id,
+                    )
+
 
         return build_ingestion_response(
             existing,
             duplicate=True,
-            provider_transcript_id=payload.provider_transcript_id,
+            provider_transcript_id=provider_transcript_id,
         )
 
-    # 4. Find the corresponding Recallo meeting.
+    # 6. Associate with an existing Recallo meeting.
     meeting = await find_matching_meeting(
         db=db,
         owner_id=user.id,
         payload=payload,
+        started_at=started_at,
     )
 
-    # 5. Serialize optional chat messages.
-    chat_messages_json = None
+    # 7. Save the transcript.
+    platform = (
+        payload.meeting_software
+        .strip()
+        .lower()
+        .replace(" ", "_")
+    )
 
-    if payload.chat_messages:
-
-        chat_messages_json = json.dumps(
-            [
-                message.model_dump(
-                    mode="json",
-                    exclude_none=True,
-                )
-                for message in payload.chat_messages
-            ],
-            ensure_ascii=False,
-        )
-
-    # 6. Create the transcript record.
     transcript = Transcript(
         owner_id=user.id,
         meeting_id=meeting.id if meeting else None,
         provider="transcriptonic",
         provider_fingerprint=fingerprint,
-        meeting_title=(meeting.title if meeting else payload.meeting_title),
-        meeting_platform=payload.meeting_platform,
-        started_at=payload.started_at,
-        ended_at=payload.ended_at,
-        raw_transcript=payload.transcript_text,
+        meeting_title=(
+            meeting.title if meeting else payload.meeting_title
+        ),
+        meeting_platform=platform,
+        started_at=started_at,
+        ended_at=ended_at,
+        raw_transcript=transcript_text,
         chat_messages=chat_messages_json,
-        processing_status=("pending" if meeting else "unmatched_meeting"),
+        processing_status=(
+            "pending" if meeting else "unmatched_meeting"
+        ),
     )
 
     db.add(transcript)
@@ -383,7 +584,6 @@ async def receive_transcriptonic_transcript(
         await db.refresh(transcript)
 
     except IntegrityError:
-        # Handle concurrent delivery of the same transcript.
         await db.rollback()
 
         existing = await find_existing_transcript(
@@ -395,26 +595,21 @@ async def receive_transcriptonic_transcript(
         if existing is None:
             raise
 
-        ensure_same_transcript(
-            existing,
-            payload,
-        )
-
         return build_ingestion_response(
             existing,
             duplicate=True,
-            provider_transcript_id=payload.provider_transcript_id,
+            provider_transcript_id=provider_transcript_id,
         )
 
     logger.info(
-        "Transcript ingested: transcript_id=%s owner_id=%s " "meeting_matched=%s",
+        "TranscripTonic transcript received: "
+        "transcript_id=%s meeting_matched=%s",
         transcript.id,
-        user.id,
         meeting is not None,
     )
 
     return build_ingestion_response(
         transcript,
         duplicate=False,
-        provider_transcript_id=payload.provider_transcript_id,
+        provider_transcript_id=provider_transcript_id,
     )

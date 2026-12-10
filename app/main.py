@@ -1,5 +1,5 @@
-from contextlib import asynccontextmanager
-
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
@@ -16,7 +16,12 @@ from app.api.routes.calendar import router as calendar_router
 from app.api.routes.agent import router as agent_router
 from app.api.routes.webhooks import router as webhooks_router
 from app.api.routes.analytics import router as analytics_router
+from app.api.routes.meetings import router as meetings_router
+from app.api.routes.transcripts import router as transcripts_router
+from app.workers.transcript_worker import run_worker
+import logging
 
+logger = logging.getLogger(__name__)
 
 configure_logging()
 
@@ -31,19 +36,44 @@ if not session_secret:
 # Manage application startup and shutdown.
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-
     mcp_manager = MCPClientManager()
+    transcript_worker_task: asyncio.Task[None] | None = None
 
     try:
+        # Connect to the MCP server.
         await mcp_manager.connect()
-
         app.state.mcp_manager = mcp_manager
+
+        logger.info("MCP client manager connected.")
+
+        # Start the existing transcript background worker.
+        transcript_worker_task = asyncio.create_task(
+            run_worker(),
+            name="recallo-transcript-worker",
+        )
+
+        app.state.transcript_worker_task = transcript_worker_task
+
+        logger.info("Recallo transcript worker scheduled.")
 
         yield
 
     finally:
-        await mcp_manager.close()
-        await engine.dispose()
+        # Stop the worker when FastAPI shuts down.
+        if transcript_worker_task is not None:
+            transcript_worker_task.cancel()
+
+            with suppress(asyncio.CancelledError):
+                await transcript_worker_task
+
+        # Release application resources.
+        try:
+            await mcp_manager.close()
+            logger.info("MCP client manager closed.")
+
+        finally:
+            await engine.dispose()
+            logger.info("Database engine disposed.")
 
 
 app = FastAPI(
@@ -76,7 +106,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_origin],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Content-Type"],
 )
 
@@ -113,6 +143,16 @@ app.include_router(
 
 app.include_router(
     analytics_router,
+    prefix=settings.api_prefix,
+)
+
+app.include_router(
+    meetings_router,
+    prefix=settings.api_prefix,
+)
+
+app.include_router(
+    transcripts_router,
     prefix=settings.api_prefix,
 )
 

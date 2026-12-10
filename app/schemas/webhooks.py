@@ -1,8 +1,7 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import (
-    AnyHttpUrl,
     BaseModel,
     ConfigDict,
     Field,
@@ -29,98 +28,110 @@ class TranscriptChatMessage(BaseModel):
 
 
 class TranscriptCompletedWebhook(BaseModel):
+    model_config = ConfigDict(extra="ignore")
 
-    model_config = ConfigDict(extra="forbid")
+    webhook_body_type: Literal["simple", "advanced"] | None = None
 
-    provider_transcript_id: str = Field(
-        min_length=1,
-        max_length=255,
-    )
+    meeting_software: str
+    meeting_title: str
 
-    meeting_title: str = Field(
-        min_length=1,
-        max_length=250,
-    )
+    meeting_start_timestamp: str
+    meeting_end_timestamp: str
 
-    meeting_platform: str = Field(
-        default="google_meet",
-        min_length=2,
-        max_length=50,
-    )
+    transcript: str | list[dict[str, Any]]
 
-    google_meet_url: AnyHttpUrl | None = None
+    chat_messages: str | list[dict[str, Any]] | None = None
 
-    google_event_id: str | None = Field(
-        default=None,
-        max_length=255,
-    )
+    # Optional compatibility fields for other webhook versions.
+    provider_transcript_id: str | None = None
+    google_event_id: str | None = None
+    google_meet_url: str | None = None
 
-    started_at: datetime | None = None
-
-    ended_at: datetime | None = None
-
-    transcript_text: str = Field(
-        min_length=1,
-        max_length=1_500_000,
-    )
-
-    chat_messages: list[TranscriptChatMessage] = Field(
-        default_factory=list,
-        max_length=2000,
-    )
-
-    @field_validator("provider_transcript_id")
+    @model_validator(mode="before")
     @classmethod
-    def validate_provider_id(cls, value: str) -> str:
-        value = value.strip()
+    def normalize_field_names(cls, values):
+        if not isinstance(values, dict):
+            return values
 
-        if not value:
-            raise ValueError("Provider transcript ID cannot be empty.")
+        values = dict(values)
 
-        return value
+        aliases = {
+            "webhook_body_type": "webhookBodyType",
+            "meeting_software": "meetingSoftware",
+            "meeting_title": "meetingTitle",
+            "meeting_start_timestamp": "meetingStartTimestamp",
+            "meeting_end_timestamp": "meetingEndTimestamp",
+            "chat_messages": "chatMessages",
+            "provider_transcript_id": "providerTranscriptId",
+            "google_event_id": "googleEventId",
+            "google_meet_url": "googleMeetUrl",
+        }
 
-    @field_validator("google_event_id")
-    @classmethod
-    def validate_event_id(
-        cls,
-        value: str | None,
-    ) -> str | None:
+        for field, alias in aliases.items():
+            if field not in values and alias in values:
+                values[field] = values[alias]
 
-        if value is None:
-            return None
+        # Compatibility with Recallo's older internal payload.
+        legacy_aliases = {
+            "meeting_software": "meeting_platform",
+            "meeting_start_timestamp": "started_at",
+            "meeting_end_timestamp": "ended_at",
+            "transcript": "transcript_text",
+        }
 
-        value = value.strip()
+        for field, legacy_field in legacy_aliases.items():
+            if field not in values and legacy_field in values:
+                values[field] = values[legacy_field]
 
-        return value or None
+        return values
 
-    @model_validator(mode="after")
-    def validate_meeting_reference(self):
+    def to_transcript_text(self) -> str:
+        """Convert simple and advanced transcripts into plain text."""
 
-        if not self.google_event_id and not self.google_meet_url:
-            raise ValueError("Provide either google_event_id or google_meet_url.")
+        if isinstance(self.transcript, str):
+            return self.transcript.strip()
 
-        for field_name in (
-            "started_at",
-            "ended_at",
-        ):
-            value = getattr(self, field_name)
+        lines = []
 
-            if value is not None:
-                if value.tzinfo is None or value.utcoffset() is None:
-                    raise ValueError(f"{field_name} must include a timezone.")
+        for segment in self.transcript:
+            speaker = segment.get("personName") or "Unknown speaker"
+            timestamp = segment.get("timestamp")
+            content = segment.get("transcriptText") or ""
 
-        if self.started_at and self.ended_at and self.ended_at <= self.started_at:
-            raise ValueError("ended_at must be later than started_at.")
+            if timestamp:
+                lines.append(
+                    f"{speaker} ({timestamp})\n{content}"
+                )
+            else:
+                lines.append(
+                    f"{speaker}\n{content}"
+                )
 
-        if self.google_meet_url:
+        return "\n\n".join(lines)
 
-            url = self.google_meet_url
+    def to_chat_message_records(self) -> list[dict[str, Any]]:
+        """Normalize simple and advanced chat messages."""
 
-            if url.scheme != "https" or url.host.lower() != "meet.google.com":
-                raise ValueError("google_meet_url must be a valid Google Meet URL.")
+        if not self.chat_messages:
+            return []
 
-        return self
+        if isinstance(self.chat_messages, str):
+            return [
+                {
+                    "speaker": "Meeting chat",
+                    "timestamp": None,
+                    "text": self.chat_messages.strip(),
+                }
+            ]
 
+        return [
+            {
+                "speaker": item.get("personName") or "Unknown",
+                "timestamp": item.get("timestamp"),
+                "text": item.get("chatMessageText") or "",
+            }
+            for item in self.chat_messages
+        ]
 
 class WebhookSecretResponse(BaseModel):
 
@@ -144,3 +155,8 @@ class TranscriptIngestionResponse(BaseModel):
     meeting_id: str | None = None
 
     processing_status: str
+
+class WebhookConfigurationStatus(BaseModel):
+    configured: bool
+    endpoint_path: str
+    authentication: str

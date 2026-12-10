@@ -466,7 +466,26 @@ async def classify_intent(
             "intent": intent,
             "intent_confidence": confidence,
             "workflow_status": "processing",
-            # Clear errors from a previous invocation.
+
+            # Clear data belonging to the previous operation.
+            "meeting_request": {},
+
+            "resolved_participants": [],
+            "unresolved_participants": [],
+
+            "available_slots": [],
+            "selected_slot": None,
+
+            "approval_request": None,
+            "approval_decision": None,
+            "pending_participant_confirmation": None,
+
+            "event_id": None,
+            "created_meeting": None,
+            "rsvp_sync_result": None,
+
+            "response_text": None,
+
             "error_code": None,
             "error_message": None,
         }
