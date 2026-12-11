@@ -1,6 +1,5 @@
 import {
     ArrowRight,
-    BrainCircuit,
     CalendarDays,
     ChartNoAxesCombined,
     FileText,
@@ -58,9 +57,11 @@ export default function LoginPage() {
                 <div className="absolute -bottom-40 -left-20 h-96 w-96 rounded-full bg-blue-500/20 blur-3xl" />
 
                 <div className="relative flex items-center gap-3">
-                    <div className="rounded-xl bg-indigo-500 p-2.5">
-                        <BrainCircuit size={26} />
-                    </div>
+                    <img
+                        src="/recallo-icon.png"
+                        alt=""
+                        className="h-8 w-8 shrink-0 object-contain"
+                    />
                     <span className="text-2xl font-bold tracking-tight">
                         Recallo
                     </span>
@@ -117,9 +118,11 @@ export default function LoginPage() {
             <section className="flex items-center justify-center px-6 py-16">
                 <div className="w-full max-w-md">
                     <div className="mb-12 flex items-center gap-3 lg:hidden">
-                        <div className="rounded-xl bg-indigo-600 p-2.5 text-white">
-                            <BrainCircuit size={25} />
-                        </div>
+                        <img
+                            src="/recallo-icon.png"
+                            alt=""
+                            className="h-8 w-8 shrink-0 object-contain"
+                        />
                         <span className="text-2xl font-bold text-slate-900">
                             Recallo
                         </span>
