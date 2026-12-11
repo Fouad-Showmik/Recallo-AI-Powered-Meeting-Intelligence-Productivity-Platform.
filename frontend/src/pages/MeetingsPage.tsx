@@ -539,6 +539,9 @@ export default function MeetingsPage() {
                     <p className="mt-2 text-sm text-slate-500">
                         Schedule and manage your meetings.
                     </p>
+                    <p className="mt-1 text-xs text-slate-400">
+                        Invitee responses are synced from Google Calendar. Use “Refresh responses” to check for updates.
+                    </p>
                 </div>
 
                 <div className="flex gap-3">
@@ -1169,8 +1172,15 @@ export default function MeetingsPage() {
                                                         )
                                                     }
                                                     className="rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                                                    title="Refresh attendee responses from Google Calendar"
                                                 >
-                                                    Sync RSVP
+                                                    <span className="inline-flex items-center gap-2">
+                                                        <RefreshCw
+                                                            size={14}
+                                                            className={busyMeetingId === meeting.google_event_id ? "animate-spin" : ""}
+                                                        />
+                                                        Refresh responses
+                                                    </span>
                                                 </button>
 
                                             )}

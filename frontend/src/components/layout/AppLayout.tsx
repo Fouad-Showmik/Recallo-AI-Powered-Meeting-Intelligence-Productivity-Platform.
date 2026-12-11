@@ -148,9 +148,11 @@ export default function AppLayout() {
             >
                 <div className="flex h-20 items-center justify-between border-b border-white/10 px-6">
                     <div className="flex items-center gap-3">
-                        <div className="rounded-xl bg-indigo-500 p-2.5">
-                            <BrainCircuit size={23} />
-                        </div>
+                        <img
+                            src="/recallo-icon.png"
+                            alt="Recallo"
+                            className="h-11 w-11 shrink-0 object-contain"
+                        />
                         <span className="text-xl font-bold tracking-tight">
                             Recallo
                         </span>
@@ -224,6 +226,13 @@ export default function AppLayout() {
                             <LogOut size={17} />
                         </button>
                     </div>
+
+                    <p className="mt-4 border-t border-slate-700/50 px-2 pt-3 text-center text-[10px] tracking-wide text-slate-500">
+                        © {new Date().getFullYear()}{" "}
+                        <span className="font-medium text-slate-400">
+                            Mutasim Fouad Showmik
+                        </span>
+                    </p>
                 </div>
             </aside>
 
