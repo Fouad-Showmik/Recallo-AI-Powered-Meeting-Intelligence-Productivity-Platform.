@@ -20,6 +20,7 @@ from app.api.routes.meetings import router as meetings_router
 from app.api.routes.transcripts import router as transcripts_router
 from app.api.routes.action_items import router as action_items_router
 from app.api.routes.meeting_memory import router as meeting_memory_router
+from app.api.routes.prompts import router as prompts_router
 from app.workers.transcript_worker import run_worker
 import logging
 
@@ -165,6 +166,11 @@ app.include_router(
 
 app.include_router(
     meeting_memory_router,
+    prefix=settings.api_prefix,
+)
+
+app.include_router(
+    prompts_router,
     prefix=settings.api_prefix,
 )
 

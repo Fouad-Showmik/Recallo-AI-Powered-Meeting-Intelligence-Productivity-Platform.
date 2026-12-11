@@ -25,6 +25,8 @@ import type {
     AgentAvailableSlot,
     AgentWorkflowResponse,
 } from "../api/agent";
+import { getPromptSuggestions } from "../api/prompts";
+import type { PromptSuggestion } from "../api/prompts";
 
 
 interface ChatMessage {
@@ -82,6 +84,7 @@ export default function AssistantPage() {
         useState<PendingApproval | null>(null);
 
     const [error, setError] = useState<string | null>(null);
+    const [suggestions, setSuggestions] = useState<PromptSuggestion[]>([]);
 
     const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -137,6 +140,24 @@ export default function AssistantPage() {
         };
     }, []);
 
+
+    // Load assistant suggestions centrally from MCP Prompts.
+    useEffect(() => {
+        let active = true;
+
+        getPromptSuggestions("assistant")
+            .then((response) => {
+                if (active) setSuggestions(response.items);
+            })
+            .catch(() => {
+                // The assistant remains usable if MCP prompts are unavailable.
+                if (active) setSuggestions([]);
+            });
+
+        return () => {
+            active = false;
+        };
+    }, []);
 
     // Scroll to the latest conversation message.
     useEffect(() => {
@@ -631,21 +652,18 @@ export default function AssistantPage() {
 
                 <div className="border-t border-slate-200 bg-white p-4 sm:p-5">
 
-                    {messages.length === 1 && (
+                    {messages.length === 1 && suggestions.length > 0 && (
                         <div className="mb-3 flex flex-wrap gap-2">
-                            {[
-                                "Schedule a 30-minute project meeting next week.",
-                                "Check my availability tomorrow.",
-                                "What decisions were made in my recent meetings?",
-                            ].map((prompt) => (
+                            {suggestions.map((suggestion) => (
                                 <button
-                                    key={prompt}
+                                    key={suggestion.name}
                                     type="button"
                                     disabled={sending || restoring}
-                                    onClick={() => void sendMessage(prompt)}
+                                    onClick={() => void sendMessage(suggestion.text)}
+                                    title={suggestion.description || undefined}
                                     className="rounded-full border border-slate-200 px-3 py-1.5 text-xs text-slate-600 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 disabled:opacity-50"
                                 >
-                                    {prompt}
+                                    {suggestion.title}
                                 </button>
                             ))}
                         </div>

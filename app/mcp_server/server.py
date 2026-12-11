@@ -1,20 +1,15 @@
 from mcp.server import MCPServer
 
 from app.core.config import settings
+from app.mcp_server.prompts.meeting_prompts import register_meeting_prompts
+from app.mcp_server.prompts.scheduling_prompts import register_scheduling_prompts
+from app.mcp_server.resources.meeting_resources import register_meeting_resources
+from app.mcp_server.resources.transcript_resources import register_transcript_resources
+from app.mcp_server.tools.analytics_tools import register_analytics_tools
+from app.mcp_server.tools.calendar_tools import register_calendar_tools
+from app.mcp_server.tools.participant_tools import register_participant_tools
+from app.mcp_server.tools.transcript_tools import register_transcript_tools
 
-from app.mcp_server.tools.participant_tools import (
-    register_participant_tools,
-)
-
-from app.mcp_server.tools.calendar_tools import (
-    register_calendar_tools,
-)
-from app.mcp_server.tools.transcript_tools import (
-    register_transcript_tools,
-)
-from app.mcp_server.tools.analytics_tools import (
-    register_analytics_tools,
-)
 
 mcp = MCPServer(
     settings.app_name,
@@ -23,7 +18,11 @@ mcp = MCPServer(
         "and productivity platform. It provides capabilities "
         "for meeting scheduling, participant management, "
         "transcript processing, meeting intelligence, "
-        "persistent meeting memory and productivity analytics."
+        "persistent meeting memory and productivity analytics. "
+        "Use the semantic meeting-memory search tool for retrieval, "
+        "and read the authenticated meeting/transcript resources "
+        "when detailed context is required. Reusable UI suggestions "
+        "and meeting templates are available as MCP prompts."
     ),
 )
 
@@ -31,58 +30,36 @@ mcp = MCPServer(
 # Basic health-check tool.
 @mcp.tool()
 def recallo_health_check():
-    """
-    Check whether the Recallo MCP server is operational.
-    """
+    """Check whether the Recallo MCP server is operational."""
     return "Recallo MCP server is operational."
 
 
-# Workspace resource.
+# Public, non-user-specific workspace overview.
 @mcp.resource("recallo://workspace/overview")
 def workspace_overview():
-    """
-    Provide an overview of the Recallo workspace.
-    """
+    """Provide an overview of the Recallo workspace."""
     return """
-    Recallo Workspace
+Recallo Workspace
 
-    Capabilities:
-    - Intelligent meeting scheduling
-    - Participant directory
-    - Google Calendar integration
-    - TranscripTonic transcript ingestion
-    - Meeting summaries
-    - Decision extraction
-    - Action-item tracking
-    - Persistent meeting memory
-    - Productivity analytics
-    """
+Capabilities:
+- Intelligent meeting scheduling
+- Participant directory and groups
+- Google Calendar integration
+- TranscripTonic transcript ingestion
+- Meeting summaries and decisions
+- Action-item tracking
+- Persistent meeting memory
+- Productivity analytics
+"""
 
 
-# Meeting briefing prompt.
-@mcp.prompt(title="Prepare a meeting briefing")
-def prepare_meeting_briefing(
-    meeting_title: str,
-    participants: str = "Not specified",
-):
-    """
-    Generate instructions for preparing a meeting briefing.
-    """
-    return f"""
-    Prepare a meeting briefing for:
+# Register read-only, user-scoped meeting and transcript resources.
+register_meeting_resources(mcp)
+register_transcript_resources(mcp)
 
-    Meeting: {meeting_title}
-    Participants: {participants}
-
-    Include:
-    1. Meeting objectives
-    2. Relevant previous discussions
-    3. Outstanding action items
-    4. Important previous decisions
-    5. Suggested discussion points
-
-    Do not invent information that is not available.
-    """
+# Register centrally managed prompt templates and UI suggestions.
+register_scheduling_prompts(mcp)
+register_meeting_prompts(mcp)
 
 
 # Register application tools.

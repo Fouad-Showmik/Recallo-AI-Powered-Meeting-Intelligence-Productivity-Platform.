@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { BrainCircuit, CalendarDays, Search, Sparkles } from "lucide-react";
 
 import { searchMeetingMemory } from "../api/meetingMemory";
 import type { MeetingMemoryResult } from "../api/meetingMemory";
+import { getPromptSuggestions } from "../api/prompts";
+import type { PromptSuggestion } from "../api/prompts";
 
 function formatDate(value: string | null): string {
     if (!value) return "Meeting date unavailable";
@@ -22,6 +24,24 @@ export default function MeetingMemoryPage() {
     const [loading, setLoading] = useState(false);
     const [hasSearched, setHasSearched] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [suggestions, setSuggestions] = useState<PromptSuggestion[]>([]);
+
+    useEffect(() => {
+        let active = true;
+
+        getPromptSuggestions("meeting_memory")
+            .then((response) => {
+                if (active) setSuggestions(response.items);
+            })
+            .catch(() => {
+                // Search remains available if MCP prompt suggestions are unavailable.
+                if (active) setSuggestions([]);
+            });
+
+        return () => {
+            active = false;
+        };
+    }, []);
 
     async function handleSearch(event: React.FormEvent<HTMLFormElement>) {
         event.preventDefault();
@@ -75,9 +95,19 @@ export default function MeetingMemoryPage() {
                 </section>
             )}
 
-            {!hasSearched && (
+            {!hasSearched && suggestions.length > 0 && (
                 <div className="grid gap-3 sm:grid-cols-3">
-                    {["What decisions did we make about the project?", "Who committed to the next steps?", "What problems came up in previous meetings?"].map((suggestion) => <button key={suggestion} type="button" onClick={() => setQuery(suggestion)} className="rounded-xl border border-slate-200 bg-white p-4 text-left text-sm text-slate-600 transition hover:border-indigo-200 hover:bg-indigo-50/40">{suggestion}</button>)}
+                    {suggestions.map((suggestion) => (
+                        <button
+                            key={suggestion.name}
+                            type="button"
+                            onClick={() => setQuery(suggestion.text)}
+                            title={suggestion.description || undefined}
+                            className="rounded-xl border border-slate-200 bg-white p-4 text-left text-sm text-slate-600 transition hover:border-indigo-200 hover:bg-indigo-50/40"
+                        >
+                            {suggestion.title}
+                        </button>
+                    ))}
                 </div>
             )}
         </div>

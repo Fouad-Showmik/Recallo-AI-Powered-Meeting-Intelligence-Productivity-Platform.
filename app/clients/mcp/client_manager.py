@@ -122,6 +122,33 @@ class MCPClientManager:
 
         return result.tools
 
+    async def list_prompts(self):
+        """List prompt definitions registered by the MCP server."""
+
+        if self._client is None:
+            raise RuntimeError("MCP client is not connected.")
+
+        result = await self._client.list_prompts()
+        return result.prompts
+
+    async def list_resources(self):
+        """List static resources registered by the MCP server."""
+
+        if self._client is None:
+            raise RuntimeError("MCP client is not connected.")
+
+        result = await self._client.list_resources()
+        return result.resources
+
+    async def list_resource_templates(self):
+        """List parameterized resource templates registered by the MCP server."""
+
+        if self._client is None:
+            raise RuntimeError("MCP client is not connected.")
+
+        result = await self._client.list_resource_templates()
+        return result.resource_templates
+
     # --------------------------------------------------
     # Tool execution
     # --------------------------------------------------
