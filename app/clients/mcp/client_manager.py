@@ -65,12 +65,20 @@ class MCPClientManager:
         await stack.__aenter__()
 
         try:
-            headers = {}
+            headers: dict[str, str] = {}
+
+            # In production, internal MCP calls pass through the same origin
+            # gate as public requests. This header is never sent to browsers.
+            proxy_secret = settings.api_proxy_secret.get_secret_value()
+            if proxy_secret:
+                headers["X-Recallo-Proxy-Secret"] = proxy_secret
 
             if self._user_id:
-                headers = create_mcp_identity_headers(
-                    user_id=self._user_id,
-                    approved_actions=self._approved_actions,
+                headers.update(
+                    create_mcp_identity_headers(
+                        user_id=self._user_id,
+                        approved_actions=self._approved_actions,
+                    )
                 )
 
             http_client = httpx2.AsyncClient(

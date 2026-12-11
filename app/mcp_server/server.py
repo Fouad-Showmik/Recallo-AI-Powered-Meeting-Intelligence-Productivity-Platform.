@@ -1,4 +1,5 @@
 from mcp.server import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 
 from app.core.config import settings
 from app.mcp_server.prompts.meeting_prompts import register_meeting_prompts
@@ -68,4 +69,37 @@ register_calendar_tools(mcp)
 register_transcript_tools(mcp)
 register_analytics_tools(mcp)
 # Streamable HTTP ASGI application.
-app = mcp.streamable_http_app()
+# Production uses an explicit hostname allowlist behind Cloudflare.
+if settings.mcp_in_process:
+    import os
+
+    allowed_hosts = [
+        value.strip()
+        for value in settings.mcp_allowed_hosts.split(",")
+        if value.strip()
+    ]
+
+    render_hostname = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
+    if render_hostname:
+        allowed_hosts.extend([render_hostname, f"{render_hostname}:*"])
+
+    allowed_hosts.extend(["127.0.0.1:*", "localhost:*"])
+    allowed_hosts = list(dict.fromkeys(allowed_hosts))
+
+    allowed_origins = [
+        value.strip()
+        for value in settings.mcp_allowed_origins.split(",")
+        if value.strip()
+    ]
+    if settings.frontend_origin and settings.frontend_origin not in allowed_origins:
+        allowed_origins.append(settings.frontend_origin)
+
+    transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+    app = mcp.streamable_http_app(transport_security=transport_security)
+else:
+    # Local development retains the MCP SDK's localhost-only defaults.
+    app = mcp.streamable_http_app()

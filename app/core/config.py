@@ -44,6 +44,15 @@ class Settings(BaseSettings):
     # MCP internal authentication
     mcp_internal_shared_secret: SecretStr = SecretStr("")
 
+    # Production deployment: mount MCP inside the FastAPI ASGI application.
+    # Local development keeps the separate MCP process on port 8001.
+    mcp_in_process: bool = False
+    mcp_allowed_hosts: str = "127.0.0.1:*,localhost:*"
+    mcp_allowed_origins: str = ""
+
+    # Cloudflare Pages Functions -> Render origin protection.
+    api_proxy_secret: SecretStr = SecretStr("")
+
     # Frontend
     frontend_origin: str = "http://127.0.0.1:5500"
 

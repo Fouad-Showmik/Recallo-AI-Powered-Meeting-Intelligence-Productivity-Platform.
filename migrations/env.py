@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import settings
 from app.database.base import Base
+from app.database.session import normalize_database_url
 import app.database.models
 
 
@@ -21,7 +22,7 @@ if config.config_file_name is not None:
 # Load the database URL from .env.
 config.set_main_option(
     "sqlalchemy.url",
-    settings.database_url.replace("%", "%%"),
+    normalize_database_url(settings.database_url).replace("%", "%%"),
 )
 
 # Register all SQLAlchemy models.
@@ -58,7 +59,7 @@ def include_object(
 
 
 def run_migrations_offline() -> None:
-    url = settings.database_url
+    url = normalize_database_url(settings.database_url)
 
     context.configure(
         url=url,
