@@ -142,6 +142,31 @@ export default function LoginPage() {
                             and productivity insights.
                         </p>
                     </div>
+                    {/* Beta Testing Notice */}
+                    <div className="mb-6 rounded-xl border border-indigo-100 bg-indigo-50/70 p-4">
+                        <div className="flex items-start gap-3">
+                            <div className="rounded-lg bg-white p-2 text-indigo-600">
+                                <CalendarDays size={19} />
+                            </div>
+
+                            <div>
+                                <h3 className="text-sm font-semibold text-slate-900">
+                                    ReCallo is currently in beta
+                                </h3>
+
+                                <p className="mt-1 text-sm leading-6 text-slate-600">
+                                    Access is currently limited to approved testers.
+                                    ReCallo requests Google Calendar permissions to
+                                    check your availability and create meeting events.
+                                    Meetings are created only after your explicit approval.
+                                </p>
+
+                                <p className="mt-2 text-xs font-medium text-indigo-700">
+                                    Thank you for helping us improve ReCallo!
+                                </p>
+                            </div>
+                        </div>
+                    </div>
 
                     {error && (
                         <div className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
