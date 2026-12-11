@@ -1,6 +1,6 @@
-
 import logging
 from datetime import datetime, timezone, timedelta
+import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -156,6 +156,27 @@ def format_slots(slots: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def is_availability_count_query(query: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:how many|number of|count of)\b"
+            r".{0,60}\bslots?\b",
+            query,
+            re.IGNORECASE,
+        )
+    )
+
+
+def is_availability_list_query(query: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:show|list|display)\b"
+            r".{0,60}\bslots?\b",
+            query,
+            re.IGNORECASE,
+        )
+    )
+
 # ============================================================
 # OPENAI STRUCTURED EXTRACTION
 # ============================================================
@@ -184,6 +205,9 @@ MEETING_EXTRACTION_SCHEMA = {
         },
         "preferred_start_at": {
             "type": ["string", "null"],
+        },
+        "time_window_specified": {
+            "type": "boolean",
         },
         "attendees": {
             "type": "array",
@@ -216,6 +240,7 @@ MEETING_EXTRACTION_SCHEMA = {
         "availability_start_at",
         "availability_end_at",
         "preferred_start_at",
+        "time_window_specified",
         "attendees",
         "event_id",
     ],
@@ -235,6 +260,80 @@ async def extract_request_details_node(
 
     intent = state.get("intent", "unknown")
     timezone = runtime.context.timezone
+
+    latest_request = state.get("request_text", "").strip()
+
+    availability_context = (
+        state.get("availability_context") or {}
+    )
+
+    is_count_followup = (
+        is_availability_count_query(latest_request)
+    )
+
+    is_list_followup = (
+        is_availability_list_query(latest_request)
+    )
+
+    if (
+        intent == "check_availability"
+        and availability_context
+        and (is_count_followup or is_list_followup)
+    ):
+
+        context_status = availability_context.get("status")
+
+        if context_status == "awaiting_time_preference":
+            return assistant_update(
+                "I haven't checked your calendar yet. "
+                "Which time window would you prefer? "
+                "You can choose morning, afternoon, "
+                "or a specific time.",
+                "awaiting_user_input",
+                available_slots=[],
+                selected_slot=None,
+            )
+
+        if context_status == "checked":
+
+            total = availability_context.get(
+                "total_available_slots", 0
+            )
+
+            duration = availability_context.get(
+                "duration_minutes", 30
+            )
+
+            if is_count_followup:
+
+                if total == 0:
+                    response_text = (
+                        "There are no available meeting "
+                        "times in the last checked window."
+                    )
+                else:
+                    response_text = (
+                        f"There are {total} available "
+                        f"{duration}-minute starting times "
+                        "in the time window I just checked."
+                    )
+
+            else:
+
+                response_text = (
+                    f"I found {total} available "
+                    f"{duration}-minute starting times. "
+                    "Rather than listing every option, "
+                    "would you like me to check a specific "
+                    "time or a narrower time range?"
+                )
+
+            return assistant_update(
+                response_text,
+                "completed",
+                available_slots=[],
+                selected_slot=None,
+            )
 
     try:
         local_now = datetime.now(
@@ -267,6 +366,17 @@ async def extract_request_details_node(
         else "\nNo saved participant groups are available.\n"
     )
 
+    previous_availability_context = (
+        state.get("availability_context") or {}
+    )
+
+    context_note = (
+        "\nPrevious availability context:\n"
+        f"{previous_availability_context}\n"
+        if previous_availability_context
+        else ""
+    )
+
     instructions = f"""
 You are Recallo's meeting information extraction component.
 
@@ -274,6 +384,7 @@ Current local datetime: {local_now}
 User timezone: {timezone}
 Current intent: {intent}
 {group_context}
+{context_note}
 
 Extract the information needed for the current request.
 
@@ -301,6 +412,32 @@ Rules:
     Calendar event ID.
 12. Return null for unavailable optional values.
 13. If an essential value is missing, leave it null.
+14. For check_availability, determine whether the user
+    explicitly specified a time window.
+
+15. Set time_window_specified to false when the user
+    provides only a date, for example:
+    "Show my available slots tomorrow."
+
+16. Set time_window_specified to true when the user
+    explicitly specifies a time preference.
+
+17. Interpret these time-of-day preferences in the
+    user's configured timezone:
+
+    - Morning: 09:00–12:00
+    - Afternoon: 12:00–17:00
+    - Evening: 17:00–20:00
+
+18. For an explicitly requested start time, populate
+    preferred_start_at.
+
+19. When the user responds to a previous availability
+    clarification with only a time or time-of-day,
+    preserve the date from the previous conversation.
+
+20. Do not interpret the default 09:00–17:00 search
+    window as an explicitly selected time preference.
 """
 
     messages = get_message_history(state)
@@ -374,15 +511,10 @@ Rules:
         "description": extracted["description"],
         "timezone": extracted["timezone"],
         "duration_minutes": extracted["duration_minutes"],
-        "availability_start_at": extracted[
-            "availability_start_at"
-        ],
-        "availability_end_at": extracted[
-            "availability_end_at"
-        ],
-        "preferred_start_at": extracted[
-            "preferred_start_at"
-        ],
+        "availability_start_at": extracted["availability_start_at"],
+        "availability_end_at": extracted["availability_end_at"],
+        "preferred_start_at": extracted["preferred_start_at"],
+        "time_window_specified": extracted["time_window_specified"],
         "attendees": extracted["attendees"],
     }
 
@@ -447,6 +579,30 @@ Rules:
                 available_slots=[],
                 selected_slot=None,
             )
+    if intent == "check_availability" and not meeting_request.get(
+        "time_window_specified", False
+    ):
+
+        pending_context = {
+            "status": "awaiting_time_preference",
+            "search_start_at": meeting_request["availability_start_at"],
+            "search_end_at": meeting_request["availability_end_at"],
+            "timezone": timezone,
+            "duration_minutes": meeting_request["duration_minutes"],
+        }
+
+        return assistant_update(
+            "What time window would you prefer? "
+            "You can choose morning, afternoon, "
+            "or provide a specific time. "
+            "I'll use 30 minutes unless you specify "
+            "a different duration.",
+            "awaiting_user_input",
+            meeting_request=meeting_request,
+            availability_context=pending_context,
+            available_slots=[],
+            selected_slot=None,
+        )
 
     if intent == "resolve_participant":
 
@@ -883,17 +1039,28 @@ async def check_availability_node(
     )
 
     all_slots = result.get("slots", [])
-
-    if not all_slots:
-        return assistant_update(
-            "I couldn't find any available meeting slots "
-            "during the requested period.",
-            "completed",
-            available_slots=[],
-            selected_slot=None,
-        )
-
     intent = state.get("intent")
+
+    duration_minutes = int(
+        request.get("duration_minutes") or 30
+    )
+
+    timezone_name = request.get(
+        "timezone",
+        runtime.context.timezone,
+    )
+
+    availability_context = {
+        "status": "checked",
+        "search_start_at": start_at,
+        "search_end_at": end_at,
+        "timezone": timezone_name,
+        "duration_minutes": duration_minutes,
+        "total_available_slots": len(all_slots),
+        "checked_at": datetime.now(
+            ZoneInfo(timezone_name)
+        ).isoformat(),
+    }
 
     # --------------------------------------------------------
     # Availability-only request
@@ -901,13 +1068,78 @@ async def check_availability_node(
 
     if intent == "check_availability":
 
-        suggested_slots = all_slots[:5]
+        if not all_slots:
+            return assistant_update(
+                "I couldn't find any available times "
+                "during that window. Would you like me "
+                "to check another time range?",
+                "completed",
+                available_slots=[],
+                selected_slot=None,
+                availability_context=availability_context,
+            )
+
+        # Check an explicitly requested time.
+        if preferred_dt is not None:
+
+            matching_slot = next(
+                (
+                    slot
+                    for slot in all_slots
+                    if safe_parse_datetime(
+                        slot.get("start_at")
+                    ) == preferred_dt
+                ),
+                None,
+            )
+
+            if matching_slot is not None:
+
+                response_text = (
+                    f"Yes! You're available from "
+                    f"{matching_slot['start_at']} to "
+                    f"{matching_slot['end_at']}. "
+                    "Would you like to schedule a meeting "
+                    "at that time?"
+                )
+
+            else:
+
+                response_text = (
+                    "That exact starting time was not "
+                    "found among the available 15-minute "
+                    "starting-time options. Would you "
+                    "like me to check another time?"
+                )
+
+        else:
+
+            response_text = (
+                f"I found {len(all_slots)} available "
+                f"{duration_minutes}-minute starting times "
+                "in your requested time window. "
+                "What specific start time would you like "
+                "me to check?"
+            )
 
         return assistant_update(
-            "Here are your available meeting times:\n\n"
-            + format_slots(suggested_slots),
+            response_text,
             "completed",
-            available_slots=suggested_slots,
+            available_slots=[],
+            selected_slot=None,
+            availability_context=availability_context,
+        )
+
+    # --------------------------------------------------------
+    # Meeting scheduling: preserve existing behavior
+    # --------------------------------------------------------
+
+    if not all_slots:
+        return assistant_update(
+            "I couldn't find any available meeting slots "
+            "during the requested period.",
+            "completed",
+            available_slots=[],
             selected_slot=None,
         )
 

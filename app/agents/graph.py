@@ -137,6 +137,42 @@ Classify the user's latest request into exactly one intent:
     The request cannot confidently be assigned
     to another category.
 
+AVAILABILITY FOLLOW-UP PRIORITY
+
+Use recent conversation context when interpreting availability questions.
+
+1. When the current conversation is about checking calendar
+   availability, interpret follow-up questions about available
+   slots or time options as check_availability.
+
+2. Examples that MUST be classified as check_availability
+   in an availability-related conversation:
+
+   - "How many slots are there?"
+   - "Show me the time slots."
+   - "Are there any available times?"
+   - "Is 10 AM available?"
+   - "What about 11 AM?"
+   - "Check tomorrow morning."
+
+3. Do not classify questions about available calendar slots
+   as meeting_frequency.
+
+4. meeting_frequency is exclusively for historical or
+   scheduled meeting counts and trends, such as:
+
+   - "How many meetings did I have last week?"
+   - "How many meetings do I have this month?"
+   - "Show my weekly meeting frequency."
+
+5. Short responses such as "morning", "afternoon",
+   "10 AM", or "between 10 and 11" must retain the
+   check_availability intent when answering a previous
+   availability clarification.
+
+6. Never discard the previous availability context when
+   handling a related follow-up.
+
 Classification rules:
 - Classify the user's actual intent.
 - Use recent conversation context when relevant.
@@ -533,6 +569,42 @@ async def classify_intent(
         intent = result.get("intent")
         confidence = float(result.get("confidence", 0.0))
 
+        previous_availability = (
+            state.get("availability_context") or {}
+        )
+
+        latest_message = request_text.strip()
+
+        availability_followup = bool(
+            re.search(
+                r"\b(?:how many|number of|count of)\b"
+                r".{0,60}\bslots?\b",
+                latest_message,
+                re.IGNORECASE,
+            )
+            or re.search(
+                r"\b(?:show|list|display)\b"
+                r".{0,60}\bslots?\b",
+                latest_message,
+                re.IGNORECASE,
+            )
+            or re.search(
+                r"\b(?:morning|afternoon|evening)\b"
+                r"|\b(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b",
+                latest_message,
+                re.IGNORECASE,
+            )
+        )
+
+        if (
+            state.get("intent") == "check_availability"
+            and previous_availability.get("status")
+            in ("awaiting_time_preference", "checked")
+            and availability_followup
+        ):
+            intent = "check_availability"
+            confidence = 1.0
+
         # ----------------------------------------------------
         # Validate classification
         # ----------------------------------------------------
@@ -558,26 +630,24 @@ async def classify_intent(
             "intent": intent,
             "intent_confidence": confidence,
             "workflow_status": "processing",
-
             # Clear data belonging to the previous operation.
             "meeting_request": {},
-
             "resolved_participants": [],
             "unresolved_participants": [],
-
             "available_slots": [],
             "selected_slot": None,
-
+            "availability_context": (
+                state.get("availability_context")
+                if intent in ("check_availability", "schedule_meeting")
+                else None
+            ),
             "approval_request": None,
             "approval_decision": None,
             "pending_participant_confirmation": None,
-
             "event_id": None,
             "created_meeting": None,
             "rsvp_sync_result": None,
-
             "response_text": None,
-
             "error_code": None,
             "error_message": None,
         }

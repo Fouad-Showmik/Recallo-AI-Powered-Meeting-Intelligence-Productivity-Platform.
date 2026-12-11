@@ -98,6 +98,7 @@ class MeetingRequest(TypedDict, total=False):
 
     timezone: str
     duration_minutes: int
+    time_window_specified: bool
 
     # Calendar search window
     availability_start_at: str
@@ -113,20 +114,33 @@ class MeetingRequest(TypedDict, total=False):
 # CALENDAR DATA
 # ============================================================
 
-#An available time slot returned by CalendarService.
+# An available time slot returned by CalendarService.
 class AvailableSlot(TypedDict):
 
     start_at: str
     end_at: str
     timezone: str
 
+class AvailabilityContext(TypedDict, total=False):
+    status: Literal[
+        "awaiting_time_preference",
+        "checked",
+    ]
+
+    search_start_at: str
+    search_end_at: str
+    timezone: str
+    duration_minutes: int
+
+    total_available_slots: int
+    checked_at: str
 
 # ============================================================
 # HUMAN APPROVAL DATA
 # ============================================================
 
-#Describes an action that requires human approval.
-#This is workflow information, NOT an authorization token.
+# Describes an action that requires human approval.
+# This is workflow information, NOT an authorization token.
 
 class ApprovalRequest(TypedDict):
 
@@ -147,7 +161,7 @@ class PendingParticipantConfirmation(TypedDict):
 # MEETING EXECUTION RESULT
 # ============================================================
 
-#Result returned after creating or updating a meeting.
+# Result returned after creating or updating a meeting.
 
 class MeetingExecutionResult(TypedDict, total=False):
 
@@ -245,6 +259,8 @@ class RecalloState(TypedDict):
     available_slots: NotRequired[list[AvailableSlot]]
 
     selected_slot: NotRequired[AvailableSlot]
+
+    availability_context: NotRequired[AvailabilityContext | None]
 
     # --------------------------------------------------------
     # Human approval workflow
