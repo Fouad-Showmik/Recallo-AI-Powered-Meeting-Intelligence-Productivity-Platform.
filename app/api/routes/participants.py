@@ -17,11 +17,116 @@ from app.schemas.participant import (
 )
 from app.repositories import participant_repository
 from app.services.participant_service import participant_service
+from app.services.participant_group_service import participant_group_service
+from app.schemas.participant_group import (
+    ParticipantGroupCreateRequest,
+    ParticipantGroupMembersUpdateRequest,
+    ParticipantGroupResponse,
+    ParticipantGroupUpdateRequest,
+)
 
 router = APIRouter(
     prefix="/participants",
     tags=["Participants"],
 )
+
+
+@router.get("/groups", response_model=list[ParticipantGroupResponse])
+async def list_participant_groups(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return await participant_group_service.list_groups(
+        db=db,
+        owner_id=current_user.id,
+    )
+
+
+@router.post(
+    "/groups",
+    response_model=ParticipantGroupResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_participant_group(
+    payload: ParticipantGroupCreateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        group = await participant_group_service.create_group(
+            db=db,
+            owner_id=current_user.id,
+            name=payload.name,
+        )
+        return {
+            "id": group.id,
+            "name": group.name,
+            "created_at": group.created_at,
+            "participants": [],
+            "member_count": 0,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.patch("/groups/{group_id}", response_model=ParticipantGroupResponse)
+async def rename_participant_group(
+    group_id: UUID,
+    payload: ParticipantGroupUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        group = await participant_group_service.rename_group(
+            db=db,
+            owner_id=current_user.id,
+            group_id=group_id,
+            name=payload.name,
+        )
+        if group is None:
+            raise HTTPException(status_code=404, detail="Participant group not found.")
+        groups = await participant_group_service.list_groups(db, current_user.id)
+        return next(item for item in groups if item["id"] == group.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.put("/groups/{group_id}/members", response_model=ParticipantGroupResponse)
+async def update_participant_group_members(
+    group_id: UUID,
+    payload: ParticipantGroupMembersUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        updated = await participant_group_service.replace_members(
+            db=db,
+            owner_id=current_user.id,
+            group_id=group_id,
+            participant_ids=payload.participant_ids,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Participant group not found.")
+        groups = await participant_group_service.list_groups(db, current_user.id)
+        return next(item for item in groups if item["id"] == group_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.delete("/groups/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_participant_group(
+    group_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    deleted = await participant_group_service.delete_group(
+        db=db,
+        owner_id=current_user.id,
+        group_id=group_id,
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Participant group not found.")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("", response_model=ParticipantDirectoryResponse)

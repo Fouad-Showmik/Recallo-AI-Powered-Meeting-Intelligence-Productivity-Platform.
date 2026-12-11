@@ -158,7 +158,6 @@ export default function AnalyticsPage() {
 
     useEffect(() => {
         let active = true;
-        setLoading(true);
 
         fetchDashboardData(groupBy)
             .then((dashboardData) => {
@@ -354,7 +353,10 @@ export default function AnalyticsPage() {
                         <select
                             aria-label="Meeting frequency grouping"
                             value={groupBy}
-                            onChange={(event) => setGroupBy(event.target.value as GroupBy)}
+                            onChange={(event) => {
+                                setLoading(true);
+                                setGroupBy(event.target.value as GroupBy);
+                            }}
                             className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 outline-none focus:border-indigo-500"
                         >
                             <option value="day">Daily</option>

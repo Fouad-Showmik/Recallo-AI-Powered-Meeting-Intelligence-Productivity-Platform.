@@ -201,6 +201,15 @@ class RecalloMCPTools:
     # PARTICIPANT OPERATIONS
     # ========================================================
 
+    async def list_participant_groups(self) -> list[str]:
+        """Return the authenticated user's participant group names."""
+        result = await self._call(
+            tool_name="list_participant_groups",
+            arguments={},
+        )
+        groups = result.get("groups", [])
+        return [str(name) for name in groups if str(name).strip()]
+
     async def resolve_participant(
         self,
         display_name: str | None = None,

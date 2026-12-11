@@ -30,8 +30,8 @@ import type {
     Meeting,
     MeetingStatus,
 } from "../types/api";
-import { listParticipants } from "../api/participants";
-import type { ParticipantDirectoryItem } from "../api/participants";
+import { listParticipantGroups, listParticipants } from "../api/participants";
+import type { ParticipantDirectoryItem, ParticipantGroup } from "../api/participants";
 
 function getDefaultMeetingTimes() {
     const start = new Date();
@@ -137,19 +137,47 @@ function parseAttendeeEmails(
     value: string,
     participants: ParticipantDirectoryItem[],
     selectedEmails: string[] = [],
+    groups: ParticipantGroup[] = [],
+    selectedGroupIds: string[] = [],
 ) {
-    const emails = [
+    // Use a Map so manually entered addresses, selected individuals and
+    // overlapping groups never create duplicate meeting invitees.
+    const attendees = new Map<string, string | undefined>();
+
+    const addAttendee = (email: string, displayName?: string | null) => {
+        const normalizedEmail = email.trim().toLowerCase();
+        if (normalizedEmail && !attendees.has(normalizedEmail)) {
+            attendees.set(normalizedEmail, displayName || undefined);
+        }
+    };
+
+    const individualEmails = [
         ...value.split(/[,;\n]+/),
         ...selectedEmails,
-    ]
-        .map((email) => email.trim().toLowerCase())
-        .filter(Boolean);
+    ];
 
-    return [...new Set(emails)].map((email) => ({
+    for (const email of individualEmails) {
+        const normalizedEmail = email.trim().toLowerCase();
+        if (!normalizedEmail) continue;
+
+        const savedParticipant = participants.find(
+            (participant) => participant.email.toLowerCase() === normalizedEmail,
+        );
+
+        addAttendee(normalizedEmail, savedParticipant?.display_name);
+    }
+
+    for (const group of groups) {
+        if (!selectedGroupIds.includes(group.id)) continue;
+
+        for (const participant of group.participants) {
+            addAttendee(participant.email, participant.display_name);
+        }
+    }
+
+    return [...attendees.entries()].map(([email, display_name]) => ({
         email,
-        display_name: participants.find(
-            (participant) => participant.email.toLowerCase() === email,
-        )?.display_name,
+        display_name,
     }));
 }
 
@@ -187,6 +215,8 @@ export default function MeetingsPage() {
     const [savedParticipants, setSavedParticipants] = useState<ParticipantDirectoryItem[]>([]);
     const [selectedParticipantEmails, setSelectedParticipantEmails] = useState<string[]>([]);
     const [participantDropdownOpen, setParticipantDropdownOpen] = useState(false);
+    const [savedGroups, setSavedGroups] = useState<ParticipantGroup[]>([]);
+    const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
 
     const [slotDate, setSlotDate] = useState(getToday());
     const [slotDuration, setSlotDuration] = useState(30);
@@ -251,6 +281,7 @@ export default function MeetingsPage() {
 
     useEffect(() => {
         let active = true;
+
         listParticipants()
             .then((response) => {
                 if (active) setSavedParticipants(response.items);
@@ -258,6 +289,15 @@ export default function MeetingsPage() {
             .catch(() => {
                 // Meeting creation remains available when the directory is empty
                 // or temporarily unavailable.
+            });
+
+        listParticipantGroups()
+            .then((groups) => {
+                if (active) setSavedGroups(groups);
+            })
+            .catch(() => {
+                // Individual participant invitations remain available if groups
+                // cannot be loaded.
             });
 
         return () => {
@@ -394,6 +434,8 @@ export default function MeetingsPage() {
                     attendeeEmails,
                     savedParticipants,
                     selectedParticipantEmails,
+                    savedGroups,
+                    selectedGroupIds,
                 ),
                 user_approved: true,
             });
@@ -406,6 +448,7 @@ export default function MeetingsPage() {
             setDescription("");
             setAttendeeEmails("");
             setSelectedParticipantEmails([]);
+            setSelectedGroupIds([]);
             setParticipantDropdownOpen(false);
             setShowCreateForm(false);
             setSlots([]);
@@ -860,6 +903,52 @@ export default function MeetingsPage() {
                                     {selectedParticipantEmails.length > 0 && (
                                         <p className="mt-2 text-xs text-slate-500">
                                             Selected participants will be included when you create the meeting.
+                                        </p>
+                                    )}
+                                </div>
+                            )}
+
+                            {savedGroups.length > 0 && (
+                                <div className="mt-4 max-w-md rounded-xl border border-slate-200 p-3">
+                                    <p className="mb-2 text-xs font-semibold text-slate-700">
+                                        Add participants by group
+                                    </p>
+                                    <div className="grid gap-1 sm:grid-cols-2">
+                                        {savedGroups.map((group) => {
+                                            const memberCount = group.member_count ?? group.participants.length;
+
+                                            return (
+                                                <label
+                                                    key={group.id}
+                                                    className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-sm hover:bg-slate-50"
+                                                >
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={selectedGroupIds.includes(group.id)}
+                                                        onChange={(event) => {
+                                                            setSelectedGroupIds((current) =>
+                                                                event.target.checked
+                                                                    ? [...current, group.id]
+                                                                    : current.filter((id) => id !== group.id),
+                                                            );
+                                                        }}
+                                                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                                                    />
+                                                    <span className="min-w-0 flex-1">
+                                                        <span className="block truncate font-medium text-slate-800">
+                                                            {group.name}
+                                                        </span>
+                                                        <span className="block text-xs text-slate-500">
+                                                            {memberCount} {memberCount === 1 ? "participant" : "participants"}
+                                                        </span>
+                                                    </span>
+                                                </label>
+                                            );
+                                        })}
+                                    </div>
+                                    {selectedGroupIds.length > 0 && (
+                                        <p className="mt-2 text-xs text-indigo-700">
+                                            Selected group members will be invited. Duplicate email addresses across groups are included only once.
                                         </p>
                                     )}
                                 </div>

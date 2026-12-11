@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.models.participant import Participant
 from app.repositories import participant_repository
+from app.services.participant_group_service import participant_group_service
 
 #Business logic for Recallo's Participant Directory.
 class ParticipantService:
@@ -92,6 +93,27 @@ class ParticipantService:
                 "message": (
                     "Please confirm that this is the correct participant "
                     "before saving them to your directory."
+                ),
+            }
+
+        # Resolve an exact saved group name before searching individual people.
+        # This lets the AI assistant expand a group into its saved email addresses.
+        group_match = await participant_group_service.get_group_by_name(
+            db=db,
+            owner_id=owner_id,
+            name=name,
+        )
+        if group_match is not None:
+            return {
+                "status": "group_found",
+                "group": {
+                    "id": group_match["id"],
+                    "name": group_match["name"],
+                },
+                "participants": group_match["participants"],
+                "message": (
+                    f"Found participant group '{group_match['name']}' "
+                    f"with {group_match['member_count']} members."
                 ),
             }
 

@@ -10,10 +10,23 @@ from app.mcp_server.dependencies import (
     require_approved_action,
 )
 from app.services.participant_service import participant_service
+from app.services.participant_group_service import participant_group_service
 
 
 # Register participant-related MCP tools.
 def register_participant_tools(mcp: MCPServer):
+
+    @mcp.tool()
+    async def list_participant_groups(ctx: Context):
+        """List the authenticated user's saved participant group names."""
+        async with AsyncSessionLocal() as db:
+            user, _ = await get_authenticated_mcp_user(ctx, db)
+            return {
+                "groups": await participant_group_service.list_group_names(
+                    db=db,
+                    owner_id=user.id,
+                )
+            }
 
     # Identify a participant through the authenticated
     # user's Participant Directory and previous meetings.

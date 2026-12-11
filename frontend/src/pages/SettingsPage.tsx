@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
     UserRound,
     Globe2,
@@ -13,6 +13,7 @@ import {
 import { useAuth } from "../hooks/useAuth";
 import { updateCurrentUser } from "../api/auth";
 import { API_BASE_URL } from "../api/client";
+import type { AuthUser } from "../types/api";
 
 const TIMEZONE_OPTIONS = [
     { value: "Asia/Dhaka", label: "Bangladesh — Dhaka (UTC+6)" },
@@ -39,18 +40,35 @@ const TIMEZONE_OPTIONS = [
 export default function SettingsPage() {
     const { user, refreshUser } = useAuth();
 
-    const [displayName, setDisplayName] = useState("");
-    const [timezone, setTimezone] = useState("Asia/Dhaka");
+    if (!user) {
+        return (
+            <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                Loading settings...
+            </div>
+        );
+    }
+
+    return (
+        <SettingsForm
+            key={user.id}
+            user={user}
+            refreshUser={refreshUser}
+        />
+    );
+}
+
+function SettingsForm({
+    user,
+    refreshUser,
+}: {
+    user: AuthUser;
+    refreshUser: () => Promise<void>;
+}) {
+    const [displayName, setDisplayName] = useState(user.display_name ?? "");
+    const [timezone, setTimezone] = useState(user.timezone);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [success, setSuccess] = useState<string | null>(null);
-
-    useEffect(() => {
-        if (user) {
-            setDisplayName(user.display_name ?? "");
-            setTimezone(user.timezone);
-        }
-    }, [user]);
 
     async function handleSubmit(
         event: React.FormEvent<HTMLFormElement>,

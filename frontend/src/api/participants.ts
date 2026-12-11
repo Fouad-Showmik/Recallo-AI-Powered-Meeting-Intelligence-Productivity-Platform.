@@ -57,3 +57,48 @@ export function deleteParticipant(participantId: string): Promise<void> {
         method: "DELETE",
     });
 }
+
+export interface ParticipantGroup {
+    id: string;
+    name: string;
+    created_at: string;
+    participants: ParticipantRecord[];
+    member_count: number;
+}
+
+export function listParticipantGroups(): Promise<ParticipantGroup[]> {
+    return apiRequest("/participants/groups");
+}
+
+export function createParticipantGroup(name: string): Promise<ParticipantGroup> {
+    return apiRequest("/participants/groups", {
+        method: "POST",
+        body: JSON.stringify({ name }),
+    });
+}
+
+export function renameParticipantGroup(
+    groupId: string,
+    name: string,
+): Promise<ParticipantGroup> {
+    return apiRequest(`/participants/groups/${encodeURIComponent(groupId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name }),
+    });
+}
+
+export function updateParticipantGroupMembers(
+    groupId: string,
+    participantIds: string[],
+): Promise<ParticipantGroup> {
+    return apiRequest(`/participants/groups/${encodeURIComponent(groupId)}/members`, {
+        method: "PUT",
+        body: JSON.stringify({ participant_ids: participantIds }),
+    });
+}
+
+export function deleteParticipantGroup(groupId: string): Promise<void> {
+    return apiRequest(`/participants/groups/${encodeURIComponent(groupId)}`, {
+        method: "DELETE",
+    });
+}

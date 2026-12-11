@@ -53,6 +53,11 @@ class ParticipantResponse(BaseModel):
     source: str
 
 
+class ParticipantGroupCandidate(BaseModel):
+    id: UUID
+    name: str
+
+
 class ParticipantCandidate(BaseModel):
     display_name: str
     email: EmailStr
@@ -62,6 +67,7 @@ class ParticipantCandidate(BaseModel):
 class ParticipantResolutionResponse(BaseModel):
     status: Literal[
         "found",
+        "group_found",
         "ambiguous",
         "confirmation_required",
         "email_required",
@@ -70,6 +76,8 @@ class ParticipantResolutionResponse(BaseModel):
     source: str | None = None
 
     participant: ParticipantResponse | None = None
+    group: ParticipantGroupCandidate | None = None
+    participants: list[ParticipantResponse] = Field(default_factory=list)
 
     candidate: ParticipantCandidate | None = None
 

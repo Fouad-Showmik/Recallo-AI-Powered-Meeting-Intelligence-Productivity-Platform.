@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
     CalendarDays,
     CheckCircle2,
@@ -58,22 +58,31 @@ export default function ActionItemsPage() {
     const [assigneeEmail, setAssigneeEmail] = useState("");
     const [dueDate, setDueDate] = useState("");
 
-    const loadItems = useCallback(async () => {
-        setLoading(true);
-        try {
-            const response = await listActionItems();
-            setItems(response.items);
-            setError(null);
-        } catch (err) {
-            setError(err instanceof Error ? err.message : "Unable to load action items.");
-        } finally {
-            setLoading(false);
-        }
-    }, []);
-
     useEffect(() => {
-        void loadItems();
-    }, [loadItems]);
+        let active = true;
+
+        listActionItems()
+            .then((response) => {
+                if (!active) return;
+                setItems(response.items);
+                setError(null);
+            })
+            .catch((err: unknown) => {
+                if (!active) return;
+                setError(
+                    err instanceof Error
+                        ? err.message
+                        : "Unable to load action items.",
+                );
+            })
+            .finally(() => {
+                if (active) setLoading(false);
+            });
+
+        return () => {
+            active = false;
+        };
+    }, []);
 
     const filteredItems = useMemo(() => {
         const term = search.trim().toLowerCase();

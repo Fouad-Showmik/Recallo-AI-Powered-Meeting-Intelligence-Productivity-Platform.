@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
     Download,
+    FolderPlus,
     Mail,
     Pencil,
     Plus,
@@ -15,11 +16,16 @@ import { readSheet } from "read-excel-file/browser";
 
 import {
     createParticipant,
+    createParticipantGroup,
     deleteParticipant,
+    deleteParticipantGroup,
+    listParticipantGroups,
     listParticipants,
+    renameParticipantGroup,
     updateParticipant,
+    updateParticipantGroupMembers,
 } from "../api/participants";
-import type { ParticipantDirectoryItem } from "../api/participants";
+import type { ParticipantDirectoryItem, ParticipantGroup } from "../api/participants";
 
 function formatDate(value: string): string {
     return new Intl.DateTimeFormat(undefined, {
@@ -31,7 +37,7 @@ function formatDate(value: string): string {
 
 function csvCell(value: string): string {
     // Prevent spreadsheet formula execution when a CSV is opened in Excel.
-    const safeValue = /^[\s]*[=+@\-]/.test(value) ? `'${value}` : value;
+    const safeValue = /^[\s]*[=+@-]/.test(value) ? `'${value}` : value;
     return `"${safeValue.replace(/"/g, '""')}"`;
 }
 
@@ -257,6 +263,11 @@ export default function ParticipantsPage() {
     const [showForm, setShowForm] = useState(false);
     const [displayName, setDisplayName] = useState("");
     const [email, setEmail] = useState("");
+    const [groups, setGroups] = useState<ParticipantGroup[]>([]);
+    const [newGroupName, setNewGroupName] = useState("");
+    const [savingGroup, setSavingGroup] = useState(false);
+    const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+    const [groupMemberIds, setGroupMemberIds] = useState<string[]>([]);
     const [spreadsheet, setSpreadsheet] = useState<SpreadsheetData | null>(null);
     const [nameColumn, setNameColumn] = useState<number | null>(null);
     const [emailColumn, setEmailColumn] = useState<number | null>(null);
@@ -275,9 +286,53 @@ export default function ParticipantsPage() {
         }
     }, []);
 
+    const loadGroups = useCallback(async () => {
+        try {
+            setGroups(await listParticipantGroups());
+        } catch (err) {
+            setError(err instanceof Error ? err.message : "Unable to load participant groups.");
+        }
+    }, []);
+
     useEffect(() => {
-        void loadParticipants();
-    }, [loadParticipants]);
+        let active = true;
+
+        listParticipants()
+            .then((response) => {
+                if (!active) return;
+                setParticipants(response.items);
+                setError(null);
+            })
+            .catch((err: unknown) => {
+                if (!active) return;
+                setError(
+                    err instanceof Error
+                        ? err.message
+                        : "Unable to load participants.",
+                );
+            })
+            .finally(() => {
+                if (active) setLoading(false);
+            });
+
+        listParticipantGroups()
+            .then((response) => {
+                if (active) setGroups(response);
+            })
+            .catch((err: unknown) => {
+                if (active) {
+                    setError(
+                        err instanceof Error
+                            ? err.message
+                            : "Unable to load participant groups.",
+                    );
+                }
+            });
+
+        return () => {
+            active = false;
+        };
+    }, []);
 
     const filteredParticipants = useMemo(() => {
         const term = search.trim().toLowerCase();
@@ -437,6 +492,73 @@ export default function ParticipantsPage() {
         setImportProgress("");
     }
 
+    async function handleCreateGroup(event: React.FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        const name = newGroupName.trim();
+        if (!name) return;
+
+        setSavingGroup(true);
+        setError(null);
+        setSuccess(null);
+        try {
+            await createParticipantGroup(name);
+            setNewGroupName("");
+            await loadGroups();
+            setSuccess(`Participant group "${name}" created.`);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : "Unable to create participant group.");
+        } finally {
+            setSavingGroup(false);
+        }
+    }
+
+    function startManagingGroup(group: ParticipantGroup) {
+        setEditingGroupId((current) => current === group.id ? null : group.id);
+        setGroupMemberIds(group.participants.map((participant) => participant.id));
+    }
+
+    async function handleSaveGroupMembers(group: ParticipantGroup) {
+        setSavingGroup(true);
+        setError(null);
+        setSuccess(null);
+        try {
+            await updateParticipantGroupMembers(group.id, groupMemberIds);
+            await loadGroups();
+            setEditingGroupId(null);
+            setSuccess(`Members updated for "${group.name}".`);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : "Unable to update group members.");
+        } finally {
+            setSavingGroup(false);
+        }
+    }
+
+    async function handleRenameGroup(group: ParticipantGroup) {
+        const name = window.prompt("Group name", group.name);
+        if (name === null || !name.trim() || name.trim() === group.name) return;
+        try {
+            await renameParticipantGroup(group.id, name.trim());
+            await loadGroups();
+            setSuccess("Participant group renamed.");
+            setError(null);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : "Unable to rename participant group.");
+        }
+    }
+
+    async function handleDeleteGroup(group: ParticipantGroup) {
+        if (!window.confirm(`Delete the group "${group.name}"? Participants will remain in your directory.`)) return;
+        try {
+            await deleteParticipantGroup(group.id);
+            setGroups((current) => current.filter((item) => item.id !== group.id));
+            if (editingGroupId === group.id) setEditingGroupId(null);
+            setSuccess(`Group "${group.name}" deleted. Its participants were not deleted.`);
+            setError(null);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : "Unable to delete participant group.");
+        }
+    }
+
     async function handleRename(participant: ParticipantDirectoryItem) {
         const updatedName = window.prompt("Participant name", participant.display_name);
         if (updatedName === null || !updatedName.trim() || updatedName.trim() === participant.display_name) {
@@ -462,6 +584,7 @@ export default function ParticipantsPage() {
         try {
             await deleteParticipant(participant.id);
             setParticipants((current) => current.filter((item) => item.id !== participant.id));
+            await loadGroups();
             setSuccess("Participant removed from your directory.");
             setError(null);
         } catch (err) {
@@ -614,12 +737,13 @@ export default function ParticipantsPage() {
                                                 <td className="px-4 py-3 font-medium text-slate-800">{row.displayName || "—"}</td>
                                                 <td className="px-4 py-3 text-slate-600">{row.email || "—"}</td>
                                                 <td className="px-4 py-3">
-                                                    <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-medium ${row.status === "ready"
+                                                    <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-medium ${
+                                                        row.status === "ready"
                                                             ? "bg-emerald-50 text-emerald-700"
                                                             : row.status === "duplicate"
                                                                 ? "bg-amber-50 text-amber-700"
                                                                 : "bg-red-50 text-red-700"
-                                                        }`}>
+                                                    }`}>
                                                         {row.status === "ready" ? "Ready" : row.status === "duplicate" ? "Duplicate" : "Invalid"}
                                                     </span>
                                                 </td>
@@ -678,6 +802,82 @@ export default function ParticipantsPage() {
                     </button>
                 </form>
             )}
+
+            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                    <div>
+                        <h2 className="text-lg font-bold text-slate-900">Participant groups</h2>
+                        <p className="mt-1 text-sm text-slate-500">Organize saved participants into reusable groups for meeting invitations and AI scheduling.</p>
+                    </div>
+                    <form onSubmit={(event) => void handleCreateGroup(event)} className="flex w-full gap-2 sm:max-w-md">
+                        <input
+                            value={newGroupName}
+                            onChange={(event) => setNewGroupName(event.target.value)}
+                            maxLength={100}
+                            placeholder="e.g. Interview Applicants"
+                            className="min-w-0 flex-1 rounded-xl border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-indigo-500"
+                        />
+                        <button type="submit" disabled={savingGroup || !newGroupName.trim()} className="inline-flex shrink-0 items-center gap-2 rounded-xl bg-indigo-600 px-3.5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50">
+                            <FolderPlus size={16} /> Create group
+                        </button>
+                    </form>
+                </div>
+
+                {groups.length === 0 ? (
+                    <p className="mt-5 rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500">No groups yet. Create a group to organize your participants.</p>
+                ) : (
+                    <div className="mt-5 space-y-3">
+                        {groups.map((group) => (
+                            <div key={group.id} className="rounded-xl border border-slate-200 p-4">
+                                <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                                    <div className="min-w-0">
+                                        <p className="font-semibold text-slate-900">{group.name}</p>
+                                        <p className="mt-1 text-xs text-slate-500">{group.member_count} {group.member_count === 1 ? "member" : "members"}</p>
+                                    </div>
+                                    <div className="flex items-center gap-2 self-end sm:self-center">
+                                        <button type="button" onClick={() => startManagingGroup(group)} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                                            {editingGroupId === group.id ? "Close members" : "Manage members"}
+                                        </button>
+                                        <button type="button" onClick={() => void handleRenameGroup(group)} className="rounded-lg p-2 text-slate-500 hover:bg-slate-100" aria-label={`Rename ${group.name}`}><Pencil size={15} /></button>
+                                        <button type="button" onClick={() => void handleDeleteGroup(group)} className="rounded-lg p-2 text-slate-500 hover:bg-red-50 hover:text-red-600" aria-label={`Delete ${group.name}`}><Trash2 size={15} /></button>
+                                    </div>
+                                </div>
+                                {editingGroupId === group.id && (
+                                    <div className="mt-4 border-t border-slate-100 pt-4">
+                                        {participants.length === 0 ? (
+                                            <p className="text-sm text-slate-500">Add participants to your directory before assigning group members.</p>
+                                        ) : (
+                                            <div className="grid max-h-64 gap-2 overflow-y-auto sm:grid-cols-2">
+                                                {participants.map((participant) => (
+                                                    <label key={participant.id} className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-sm hover:bg-slate-50">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={groupMemberIds.includes(participant.id)}
+                                                            onChange={(event) => setGroupMemberIds((current) => event.target.checked
+                                                                ? [...current, participant.id]
+                                                                : current.filter((id) => id !== participant.id))}
+                                                            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                                                        />
+                                                        <span className="min-w-0">
+                                                            <span className="block truncate font-medium text-slate-800">{participant.display_name}</span>
+                                                            <span className="block truncate text-xs text-slate-500">{participant.email}</span>
+                                                        </span>
+                                                    </label>
+                                                ))}
+                                            </div>
+                                        )}
+                                        <div className="mt-3 flex justify-end">
+                                            <button type="button" onClick={() => void handleSaveGroupMembers(group)} disabled={savingGroup} className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50">
+                                                {savingGroup ? "Saving..." : "Save members"}
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        ))}
+                    </div>
+                )}
+            </section>
 
             <section className="rounded-2xl border border-slate-200 bg-white shadow-sm">
                 <div className="flex flex-col gap-3 border-b border-slate-100 p-5 sm:flex-row sm:items-center sm:justify-between">

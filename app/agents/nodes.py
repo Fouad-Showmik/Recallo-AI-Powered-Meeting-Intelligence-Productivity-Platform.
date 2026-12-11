@@ -250,12 +250,30 @@ async def extract_request_details_node(
             error_code="invalid_timezone",
         )
 
+    saved_group_names: list[str] = []
+    if intent == "schedule_meeting":
+        try:
+            group_tools = RecalloMCPTools(user_id=runtime.context.user_id)
+            saved_group_names = await group_tools.list_participant_groups()
+        except Exception:
+            # Individual participant scheduling should remain available
+            # even if the group lookup is temporarily unavailable.
+            logger.exception("Could not load participant groups for request extraction.")
+
+    group_context = (
+        "\nSaved participant groups for this user:\n"
+        + "\n".join(f'- "{name}"' for name in saved_group_names)
+        if saved_group_names
+        else "\nNo saved participant groups are available.\n"
+    )
+
     instructions = f"""
 You are Recallo's meeting information extraction component.
 
 Current local datetime: {local_now}
 User timezone: {timezone}
 Current intent: {intent}
+{group_context}
 
 Extract the information needed for the current request.
 
@@ -273,12 +291,16 @@ Rules:
 7. For a meeting duration not specified by the user,
    use 30 minutes.
 8. Do not invent participant email addresses.
-9. For a participant search, extract a display name
-   and/or email.
-10. For RSVP synchronization, extract the Google
+9. If the user names one of the saved participant groups listed
+   above, include that exact group name as an attendee display_name
+   with email set to null. Do not invent or expand group members;
+   the scheduling workflow will resolve the group into its saved participants.
+10. For a participant search, extract a display name
+    and/or email.
+11. For RSVP synchronization, extract the Google
     Calendar event ID.
-11. Return null for unavailable optional values.
-12. If an essential value is missing, leave it null.
+12. Return null for unavailable optional values.
+13. If an essential value is missing, leave it null.
 """
 
     messages = get_message_history(state)
@@ -485,6 +507,7 @@ async def resolve_participants_node(
     resolved: list[ParticipantReference] = []
     resolved_attendees: list[dict[str, str]] = []
     unresolved: list[str] = []
+    seen_emails: set[str] = set()
 
     for attendee in attendees:
         display_name = attendee.get("display_name")
@@ -502,7 +525,43 @@ async def resolve_participants_node(
         status = result.get("status")
         participant = result.get("participant", {})
 
+        if status == "group_found":
+            group = result.get("group", {})
+            group_members = result.get("participants", [])
+            if not group_members:
+                unresolved.append(
+                    f"The participant group '{group.get('name', display_name)}' has no members. "
+                    "Add participants to the group before scheduling."
+                )
+                continue
+
+            for member in group_members:
+                member_email = str(member.get("email", "")).strip()
+                email_key = member_email.casefold()
+                if not member_email or email_key in seen_emails:
+                    continue
+
+                seen_emails.add(email_key)
+                resolved.append({
+                    "participant_id": member.get("id", ""),
+                    "display_name": member.get("display_name") or member_email,
+                    "email": member_email,
+                    "source": "participant_group",
+                    "resolution_status": "resolved",
+                })
+                resolved_attendees.append({
+                    "display_name": member.get("display_name") or member_email,
+                    "email": member_email,
+                })
+            continue
+
         if status == "found":
+            email_key = str(participant.get("email", "")).casefold()
+            if email_key and email_key in seen_emails:
+                continue
+            if email_key:
+                seen_emails.add(email_key)
+
             resolved_participant = {
                 "participant_id": participant["id"],
                 "display_name": participant["display_name"],
