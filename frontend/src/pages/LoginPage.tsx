@@ -151,18 +151,18 @@ export default function LoginPage() {
 
                             <div>
                                 <h3 className="text-sm font-semibold text-slate-900">
-                                    ReCallo is currently in beta
+                                    Recallo is currently in beta
                                 </h3>
 
                                 <p className="mt-1 text-sm leading-6 text-slate-600">
                                     Access is currently limited to approved testers.
-                                    ReCallo requests Google Calendar permissions to
+                                    Recallo requests Google Calendar permissions to
                                     check your availability and create meeting events.
                                     Meetings are created only after your explicit approval.
                                 </p>
 
                                 <p className="mt-2 text-xs font-medium text-indigo-700">
-                                    Thank you for helping us improve ReCallo!
+                                    Thank you for helping us improve Recallo!
                                 </p>
                             </div>
                         </div>
