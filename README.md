@@ -16,9 +16,9 @@ Recallo is an AI-powered meeting workspace that supports the meeting lifecycle: 
 
 Explore Recallo's actual application, key capabilities, and meeting intelligence workflow through this promotional video.
 
-[![Watch the Recallo Promotional Video](docs/recallo-promotional-video-thumbnail.jpg)](https://rec allo-6vp.pages.dev/media/recallo-promotional-video.mp4)
+[![Watch the Recallo Promotional Video](docs/recallo-promotional-video-thumbnail.jpg)](https://recallo-6vp.pages.dev/media/recallo-promotional-video.mp4)
 
-**▶ [Watch the Recallo Promotional Video](https://rec allo-6vp.pages.dev/media/recallo-promotional-video.mp4)**
+**▶ [Watch the Recallo Promotional Video](https://recallo-6vp.pages.dev/media/recallo-promotional-video.mp4)**
 
 ---
 
